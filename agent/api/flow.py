@@ -1826,6 +1826,37 @@ async def edit_image(body: EditImageRequest):
     return result.get("data", result)
 
 
+def make_unique_asset_filename(file_path: str, orig_name: str = None) -> str:
+    """Extracts story number and EP from file_path to create a guaranteed unique filename
+    for Google Flow asset library, e.g. 'Story35_EP01_Scene_01.jpg', preventing cross-story asset collision."""
+    import re, os
+    if not file_path and not orig_name:
+        return "asset.jpg"
+    base_name = orig_name or os.path.basename(file_path)
+    if re.match(r'^(Story|S)\d+', base_name, re.IGNORECASE):
+        return base_name
+    full_str = f"{file_path or ''} {base_name}"
+    m_story = re.search(r'[/\\\\](?:Story\s*)?(\d+)[/\\\\](?:[0-9]+\s*-\s*)?Storyboards', full_str, re.IGNORECASE)
+    if not m_story:
+        m_story = re.search(r'[/\\\\](\d{1,3})[/\\\\]', full_str)
+    story_num = m_story.group(1) if m_story else None
+    m_ep = re.search(r'(EP\d+)', full_str, re.IGNORECASE)
+    ep_str = m_ep.group(1).upper() if m_ep else ""
+    m_sc = re.search(r'Scene\s*(\d+)', full_str, re.IGNORECASE)
+    sc_str = f"Scene_{int(m_sc.group(1)):02d}" if m_sc else ""
+    ext = os.path.splitext(base_name)[1] or ".jpg"
+    if story_num and (ep_str or sc_str):
+        parts = [f"Story{story_num}"]
+        if ep_str:
+            parts.append(ep_str)
+        if sc_str:
+            parts.append(sc_str)
+        return "_".join(parts) + ext
+    elif story_num:
+        return f"Story{story_num}_{base_name}"
+    return base_name
+
+
 @router.post("/upload-image")
 async def upload_image(body: UploadImageRequest):
     """Upload a local image file to Google Flow and get a media_id."""
@@ -1840,11 +1871,12 @@ async def upload_image(body: UploadImageRequest):
         raise HTTPException(404, f"File not found: {body.file_path}")
     b64 = base64.b64encode(image_bytes).decode()
     mime = mimetypes.guess_type(body.file_path)[0] or "image/png"
-    result = await client.upload_image(b64, mime_type=mime, project_id=body.project_id, file_name=body.file_name)
+    unique_file_name = make_unique_asset_filename(body.file_path, body.file_name)
+    result = await client.upload_image(b64, mime_type=mime, project_id=body.project_id, file_name=unique_file_name)
     if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
         raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
     media_id = result.get("_mediaId")
-    return {"media_id": media_id, "raw": result.get("data", result)}
+    return {"media_id": media_id, "file_name": unique_file_name, "raw": result.get("data", result)}
 
 
 def resolve_storyboard_dir(lakorn_path: str, ton: str, ep: str) -> str:

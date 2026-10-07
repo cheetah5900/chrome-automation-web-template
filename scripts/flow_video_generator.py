@@ -348,23 +348,58 @@ def get_existing_flow_assets(api_base: str) -> list[str]:
         return []
 
 
-def check_asset_exists_in_flow(api_base: str, file_name: str, existing_assets: list[str] = None) -> bool:
-    """Checks if an image file (e.g. 'EP01 - Scene 04.jpg', 'EP01 - Scene 04', or 'Scene 04') already exists in Google Flow library."""
+def make_unique_asset_filename(file_path: str, orig_name: str = None) -> str:
+    """Extracts story number and EP from file_path to create a guaranteed unique filename
+    for Google Flow asset library, e.g. 'Story35_EP01_Scene_01.jpg', preventing cross-story asset collision."""
+    if not file_path and not orig_name:
+        return "asset.jpg"
+    base_name = orig_name or os.path.basename(file_path)
+    if re.match(r'^(Story|S)\d+', base_name, re.IGNORECASE):
+        return base_name
+    full_str = f"{file_path or ''} {base_name}"
+    m_story = re.search(r'[/\\\\](?:Story\s*)?(\d+)[/\\\\](?:[0-9]+\s*-\s*)?Storyboards', full_str, re.IGNORECASE)
+    if not m_story:
+        m_story = re.search(r'[/\\\\](\d{1,3})[/\\\\]', full_str)
+    story_num = m_story.group(1) if m_story else None
+    m_ep = re.search(r'(EP\d+)', full_str, re.IGNORECASE)
+    ep_str = m_ep.group(1).upper() if m_ep else ""
+    m_sc = re.search(r'Scene\s*(\d+)', full_str, re.IGNORECASE)
+    sc_str = f"Scene_{int(m_sc.group(1)):02d}" if m_sc else ""
+    ext = os.path.splitext(base_name)[1] or ".jpg"
+    if story_num and (ep_str or sc_str):
+        parts = [f"Story{story_num}"]
+        if ep_str:
+            parts.append(ep_str)
+        if sc_str:
+            parts.append(sc_str)
+        return "_".join(parts) + ext
+    elif story_num:
+        return f"Story{story_num}_{base_name}"
+    return base_name
+
+
+def check_asset_exists_in_flow(api_base: str, file_name: str, existing_assets: list[str] = None, image_path: str = None) -> bool:
+    """Checks if an image file (e.g. 'Story35_EP01_Scene_04.jpg', 'EP01 - Scene 04.jpg') already exists in Google Flow library."""
+    if image_path:
+        file_name = make_unique_asset_filename(image_path, file_name)
     base_name = os.path.splitext(file_name)[0]
     sc_match = re.search(r"Scene\s*(\d+)", file_name, re.IGNORECASE)
-    sc_tag = f"Scene {int(sc_match.group(1)):02d}" if sc_match else ""
+    sc_tag = f"Scene_{int(sc_match.group(1)):02d}" if sc_match else ""
+    sc_tag_alt = f"Scene {int(sc_match.group(1)):02d}" if sc_match else ""
     ep_match = re.search(r"EP\s*(\d+)", file_name, re.IGNORECASE)
     ep_tag = f"EP{int(ep_match.group(1)):02d}" if ep_match else ""
+    story_match = re.search(r"Story\s*(\d+)", file_name, re.IGNORECASE) or re.search(r"\bS(\d+)\b", file_name, re.IGNORECASE)
+    story_tag = f"Story{int(story_match.group(1))}" if story_match else ""
 
     if existing_assets is not None:
         for asset in existing_assets:
+            if story_tag and story_tag.lower() not in asset.lower():
+                # Strictly skip assets belonging to different stories!
+                continue
             if file_name.lower() in asset.lower() or base_name.lower() in asset.lower():
                 return True
-            if ep_tag:
-                if ep_tag.lower() in asset.lower() and sc_tag and sc_tag.lower() in asset.lower():
-                    return True
-            else:
-                if sc_tag and sc_tag.lower() in asset.lower():
+            if ep_tag and ep_tag.lower() in asset.lower():
+                if (sc_tag and sc_tag.lower() in asset.lower()) or (sc_tag_alt and sc_tag_alt.lower() in asset.lower()):
                     return True
         return False
 
@@ -373,13 +408,14 @@ def check_asset_exists_in_flow(api_base: str, file_name: str, existing_assets: l
         const targetFull = "{file_name}".toLowerCase();
         const targetBase = "{base_name}".toLowerCase();
         const scTag = "{sc_tag}".toLowerCase();
+        const scTagAlt = "{sc_tag_alt}".toLowerCase();
         const epTag = "{ep_tag}".toLowerCase();
+        const storyTag = "{story_tag}".toLowerCase();
         
+        if (storyTag && !text.includes(storyTag)) return false;
         if (text.includes(targetFull) || text.includes(targetBase)) return true;
         if (epTag) {{
-            if (scTag && text.includes(epTag) && text.includes(scTag)) return true;
-        }} else {{
-            if (scTag && text.includes(scTag)) return true;
+            if ((scTag && text.includes(scTag)) || (scTagAlt && text.includes(scTagAlt))) return true;
         }}
         return false;
     }})()"""
@@ -396,8 +432,8 @@ def check_asset_exists_in_flow(api_base: str, file_name: str, existing_assets: l
 
 def upload_storyboard_image(api_base: str, image_path: str, project_id: str, force: bool = False) -> str:
     """Uploads storyboard image to Google Flow library, automatically skipping if already present."""
-    file_name = os.path.basename(image_path)
-    if not force and check_asset_exists_in_flow(api_base, file_name):
+    file_name = make_unique_asset_filename(image_path)
+    if not force and check_asset_exists_in_flow(api_base, file_name, image_path=image_path):
         log(f"Asset '{file_name}' already exists on Google Flow. Skipping duplicate upload.")
         return "ALREADY_EXISTS"
 
@@ -482,6 +518,8 @@ def attach_start_frame(api_base: str, file_name: str, project_id: str = None, im
     If clear=True, purges old chips first so the scene starts fresh.
     Allows single or multiple images as required by the scene.
     """
+    if image_path:
+        file_name = make_unique_asset_filename(image_path, file_name)
     target_base = os.path.splitext(file_name)[0].strip()
     log(f"Attaching image '{target_base}' into Google Flow prompt box (clear={clear})...")
 
@@ -1075,7 +1113,7 @@ def dispatch_video_flow(
     check_settings: bool = False
 ) -> bool:
     """Dispatches a single video prompt to Google Flow queue with storyboard image attached as start frame."""
-    file_name = os.path.basename(image_path)
+    file_name = make_unique_asset_filename(image_path)
     clean_prompt = sanitize_prompt(prompt)
 
     # 1. Environment & Server checks
@@ -1084,7 +1122,7 @@ def dispatch_video_flow(
     verify_account_and_project(api_base, project_id=project_id, expected_email="dogmoneyplan@gmail.com")
 
     # 2. Attach storyboard image as start frame chip
-    select_storyboard_image_chip(api_base, file_name, project_id=project_id)
+    select_storyboard_image_chip(api_base, file_name, project_id=project_id, image_path=image_path)
 
     # 2.5 Only check/adjust settings if explicitly requested (already locked at batch session level)
     if check_settings:

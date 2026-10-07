@@ -67,7 +67,8 @@ from flow_video_generator import (
     inspect_tab_js,
     get_existing_flow_assets,
     check_asset_exists_in_flow,
-    clear_prompt_box_completely
+    clear_prompt_box_completely,
+    make_unique_asset_filename
 )
 
 def parse_range(range_str: str) -> list[int]:
@@ -446,8 +447,8 @@ def process_single_episode_videos(story_path: str, ep_num: int, scenes_spec: Opt
 
         for sc_idx in scenes_to_run:
             img_path = available_scenes[sc_idx]
-            fname = os.path.basename(img_path)
-            if not args.force and check_asset_exists_in_flow(args.api_base, fname, existing_assets):
+            fname = make_unique_asset_filename(img_path)
+            if not args.force and check_asset_exists_in_flow(args.api_base, fname, existing_assets, image_path=img_path):
                 already_present.append(sc_idx)
             else:
                 needed_uploads.append(sc_idx)
