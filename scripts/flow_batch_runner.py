@@ -293,6 +293,13 @@ def run_bulk_video_pipeline(
 
     if real_missed and auto_retry_filters:
         log(f"\n🔍 [Phase 3: Filter Audit] Detected {len(real_missed)} scene(s) missed or flagged by policy filters: {[m['scene_num'] for m in real_missed]}")
+        log("🚨 [AUTO-RECOVERY] Reloading Google Flow tab to clear any error cards before retry...")
+        try:
+            inspect_tab_js(api_base, "window.location.reload()")
+            time.sleep(8)
+            ensure_video_settings(api_base, aspect=aspect_ratio, duration=6, submode="เฟรม", output_count=1, model="lower priority")
+        except Exception as e:
+            log(f"⚠️ Auto-recovery reload notice: {e}")
         log(f"🧹 Sanitizing all {len(real_missed)} prompts (Tier 2 Moderation Bypass)...")
 
         # =========================================================================

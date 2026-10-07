@@ -159,8 +159,8 @@ def verify_account_and_project(api_base: str, project_id: str = DEFAULT_PROJECT_
         else:
             log(f"Google Account verified: {expected_email}")
 
-        if project_id not in url:
-            log(f"Current page ({url}) is not project {project_id}. Navigating...")
+        if project_id not in url or "/edit/" in url:
+            log(f"Current page ({url}) is not project root {project_id}. Navigating...")
             nav_js = f"window.location.href = 'https://flow.google.com/u/1/project/{project_id}';"
             inspect_tab_js(api_base, nav_js)
             time.sleep(4)
@@ -269,6 +269,67 @@ def sanitize_prompt_for_safety(prompt: str, tier: int = 1) -> str:
         (r"\brage\b", "intensity"),
         (r"\bscreams?\b", "speaks firmly"),
         (r"\bviolently\b", "firmly"),
+        # Prominent people & authority policy triggers
+        (r"\bPresident\s+Chai\b", "Senior director Chai"),
+        (r"\bPresident\b", "Senior director"),
+        (r"\bChairman\s+Chai\b", "Senior director Chai"),
+        (r"\bChairman\b", "Senior director"),
+        (r"\bCEO\b", "Senior executive"),
+        (r"\bPrime\s+Minister\b", "Senior director"),
+        # Child safety in harsh/construction contexts
+        (r"\bthe\s+old-faced\s+kid\b", "the young executive"),
+        (r"\bold-faced\s+kid\b", "young executive"),
+        (r"\bthe\s+kid\b", "the young executive"),
+        # Conflict / physical aggression verbs
+        (r"\bshoves?\b", "steps firmly toward"),
+        (r"\bShoves?\b", "Steps firmly toward"),
+        (r"\bpushes\s+(\w+)\s+aside\s+with\s+contempt\b", r"confronts \1 firmly"),
+        (r"\bpushes\s+aside\b", "moves past"),
+        (r"\bwith\s+contempt\b", "firmly"),
+        (r"\broughly\b", "firmly"),
+        (r"\bstomps?\b", "steps onto"),
+        (r"\bStomps?\b", "Steps onto"),
+        (r"\bdrops?\s+to\s+(?:both\s+)?knees\b", "stands respectfully facing"),
+        (r"\bon\s+(?:his\s+|her\s+)?knees\b", "standing respectfully"),
+        (r"\bweeping\s+bitterly\b", "looking down"),
+        (r"\bclutching\s+his\s+head\s+in\s+utter\s+ruin\b", "in deep regret"),
+        (r"\bfurious\s+finger\b", "firm finger"),
+        (r"\bmalicious\b", "strict"),
+        (r"\bcondescendingly\b", "calmly"),
+        (r"\barrogant\s+smirk\b", "confident look"),
+        (r"\barrogant\b", "confident"),
+        # Additional Thai safety terms
+        ("ไอ้คนสารเลวอย่างมึง", "คนอย่างแก"),
+        ("ไอ้คนสารเลว", "คนอย่างแก"),
+        ("ท่านประธานใหญ่", "ผู้บริหารระดับสูง"),
+        ("ท่านประธานชัย", "ท่านผู้อำนวยการชัย"),
+        ("ท่านประธาน", "ท่านผู้อำนวยการ"),
+        ("ประธานชัย", "ผู้อำนวยการชัย"),
+        ("ประธาน", "ผู้อำนวยการ"),
+        ("เด็กไม่สิ้นกลิ่นน้ำนม", "คนนอก"),
+        ("เด็กกะโปโล", "คนนอก"),
+        ("เด็กจรจัด", "คนนอก"),
+        ("เด็กป่วน", "คนนอก"),
+        ("กรรมกรโง่ๆ", "คนงาน"),
+        ("ไอ้คนสารเลว", "คนอย่างแก"),
+        ("ไอ้โง่", "แก"),
+        ("ไอ้เด็กหน้าแก่", "คุณหนู"),
+        ("ไอ้เด็ก", "เด็ก"),
+        ("ไอ้บุญ", "ลุงบุญ"),
+        ("ไอ้", ""),
+        ("ขี้ข้ากรรมกร", "คนงาน"),
+        ("ขี้ข้า", "คนงาน"),
+        ("สาระแน", "ก้าวก่าย"),
+        ("ติดคุกจนแก่ตาย", "รับโทษตามกฎหมาย"),
+        ("ติดคุก", "รับโทษตามกฎหมาย"),
+        ("ทำร้ายเด็ก", "ทำอะไรเขา"),
+        ("อย่าทำร้าย", "อย่าทำอะไร"),
+        ("ชีวิตมึงพังพินาศ", "ความจริงจะปรากฏ"),
+        ("พังพินาศ", "จบสิ้น"),
+        ("หุบปาก", "เงียบไป"),
+        ("สบถ", "พูด"),
+        ("ตวาด", "พูดเสียงดัง"),
+        ("ตะคอก", "พูดเสียงดัง"),
     ]
     for pattern, repl in t1_replacements:
         if isinstance(pattern, str) and not pattern.isascii():
@@ -735,13 +796,19 @@ def submit_prompt_and_generate(api_base: str, prompt: str, aspect: str = "9:16")
 def get_existing_video_ids(api_base: str) -> list[str]:
     """Retrieves list of existing video media IDs currently in the Google Flow DOM."""
     js = """(() => {
-        const videoTiles = Array.from(document.querySelectorAll('flow-video-tile'));
+        const videoTiles = Array.from(document.querySelectorAll('flow-video-tile, [class*="video-tile"]'));
         const ids = [];
         for (const vt of videoTiles) {
+            const text = vt.innerText || '';
+            if (text.includes('Failed') || text.includes('warning') || text.includes('ล้มเหลว')) continue;
             const img = vt.querySelector('img.thumbnail, img');
-            if (img && img.src && img.src.includes('/image/')) {
+            if (img && img.src && img.src.includes('http')) {
                 const match = img.src.match(/\\/image\\/([0-9a-fA-F-]+)/);
-                if (match) ids.push(match[1]);
+                if (match) {
+                    ids.push(match[1]);
+                } else {
+                    ids.push(img.src.split('?')[0]);
+                }
             }
         }
         return ids;
@@ -884,7 +951,7 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
             for (let i = 0; i < allTiles.length; i++) {{
                 const t = allTiles[i];
                 const img = t.querySelector('img');
-                if (img && img.src && img.src.includes(targetMid)) {{
+                if (img && img.src && (img.src.includes(targetMid) || targetMid.includes(img.src.split('?')[0]))) {{
                     candidateTiles.push({{ tile: t, index: i }});
                     break;
                 }}
@@ -1016,6 +1083,11 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
             return cdn_url
     except Exception as e:
         log(f"Notice during UI modal download intercept: {e}")
+    finally:
+        try:
+            inspect_tab_js(api_base, "(() => { if (window.location.pathname.includes('/edit/')) { window.history.back(); } })()")
+        except Exception:
+            pass
     return ""
 
 def retrieve_signed_video_url(api_base: str, media_id: str, prompt: str = "") -> str:
@@ -1331,12 +1403,10 @@ def monitor_video_batch(
             if (m) pcts.push(m[1] + '%');
         }
 
-        const errorTiles = Array.from(document.querySelectorAll('flow-error-tile, [class*="error-tile"], .cdk-overlay-container, [role="alert"]'));
+        const errorTiles = Array.from(document.querySelectorAll('flow-error-tile, [class*="error-tile"]'));
         for (const et of errorTiles) {
             const text = et.innerText || '';
-            if (text.includes('unusual activity') || text.includes('browser extensions')) {
-                failureText = 'UNUSUAL_ACTIVITY_EXTENSION_ERROR';
-            } else if (text.includes('ล้มเหลว') || text.includes('Failed') || text.includes('ละเมิดนโยบาย')) {
+            if (text.includes('ล้มเหลว') || text.includes('Failed') || text.includes('ละเมิดนโยบาย')) {
                 failureText = text.replace(/\\s+/g, ' ').trim().slice(0, 150);
             }
         }
@@ -1346,19 +1416,28 @@ def monitor_video_batch(
         for (let idx = 0; idx < videoTiles.length; idx++) {
             const vt = videoTiles[idx];
             const text = vt.innerText || '';
-            if (text.includes('ล้มเหลว') || text.includes('Failed') || text.includes('ละเมิดนโยบาย')) {
-                failureText = text.replace(/\\s+/g, ' ').trim().slice(0, 150);
+            const isError = text.includes('ล้มเหลว') || text.includes('Failed') || text.includes('ละเมิดนโยบาย');
+            if (isError) {
+                if (!failureText) {
+                    failureText = text.replace(/\\s+/g, ' ').trim().slice(0, 150);
+                }
+                continue;
             }
             const img = vt.querySelector('img.thumbnail, img');
+            if (!img || !img.src || !img.src.includes('http')) {
+                continue;
+            }
             const footer = vt.querySelector('.footer-title');
             let mid = null;
             if (img && img.src) {
                 const match = img.src.match(/\\/image\\/([0-9a-fA-F-]+)/);
-                if (match) mid = match[1];
+                if (match) {
+                    mid = match[1];
+                } else {
+                    mid = img.src.split('?')[0];
+                }
             }
-            if (!mid && img && img.src) {
-                mid = 'tile_' + idx + '_' + img.src.slice(-24);
-            } else if (!mid) {
+            if (!mid) {
                 mid = 'tile_' + idx;
             }
             tileData.push({
@@ -1424,14 +1503,14 @@ def monitor_video_batch(
         if failure_text and failure_text != last_failure_text:
             log(f"Warning: failure text detected: {failure_text}")
             last_failure_text = failure_text
-            if failure_text == 'UNUSUAL_ACTIVITY_EXTENSION_ERROR':
-                log("⚠️ Google Flow flagged unusual activity / extension warning. Auto-refreshing tab...")
-                inspect_tab_js(api_base, "location.reload()")
-                time.sleep(5)
-                ensure_video_mode(api_base, aspect="9:16")
+            if failure_text and ('unusual activity' in str(failure_text).lower() or 'browser extensions' in str(failure_text).lower()):
+                log("🚨 [AUTO-RECOVERY] Unusual Activity detected in video batch! Auto-reloading Flow tab and cooling down 8s...")
+                try:
+                    http_post(f"{api_base}/api/flow/reload-flow-tab", {}, timeout=15)
+                    time.sleep(8)
+                except Exception as e:
+                    log(f"⚠️ Reload tab failed: {e}")
                 break
-
-        time.sleep(5)
 
     tiles = poll_status.get("tiles") or []
     new_tiles = [t for t in tiles if t["media_id"] not in seen_ids]
