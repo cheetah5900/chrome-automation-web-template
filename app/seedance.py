@@ -392,6 +392,56 @@ def clear_seedance_image_and_prompt(driver) -> dict[str, bool]:
     prompt_cleared = clear_seedance_prompt(driver)
     return {"image_cleared": img_cleared, "prompt_cleared": prompt_cleared}
 
+def ensure_clean_composer(driver) -> dict[str, Any]:
+    """
+    Pre-flight inspection: Checks if prompt editor or reference image area has leftover content.
+    If not empty, clears them completely before proceeding.
+    """
+    has_prompt = driver.execute_script("""
+        const editor = document.querySelector('div.tiptap.ProseMirror');
+        if (!editor) return false;
+        if (editor.classList.contains('is-editor-empty')) return false;
+        const text = editor.innerText.trim();
+        const hasTags = editor.querySelectorAll('.node-reference-mention-tag, [class*="mention"]').length > 0;
+        return text.length > 0 || hasTags;
+    """)
+
+    has_images = driver.execute_script("""
+        const imgs = Array.from(document.querySelectorAll('img.image-DAOzUW, [class*="reference"] img')).filter(img => {
+            const r = img.getBoundingClientRect();
+            return r.top > 500 && r.height > 5;
+        });
+        return imgs.length > 0;
+    """)
+
+    cleared_prompt = False
+    cleared_images = False
+
+    if has_images:
+        log("[Seedance] 🔍 ตรวจพบรูปภาพเดิมค้างอยู่ในช่อง -> กำลังล้างรูปภาพออก...")
+        clear_seedance_image(driver)
+        cleared_images = True
+        time.sleep(0.3)
+
+    if has_prompt:
+        log("[Seedance] 🔍 ตรวจพบข้อความ/แท็กเดิมค้างอยู่ในกล่องข้อความ -> กำลังล้างข้อความออก...")
+        clear_seedance_prompt(driver)
+        cleared_prompt = True
+        time.sleep(0.3)
+
+    was_clean = (not has_prompt and not has_images)
+    if was_clean:
+        log("[Seedance] 🧼 ตรวจสอบความสะอาด: ช่องข้อความและรูปภาพว่างเปล่า พร้อมใช้งาน")
+
+    return {
+        "ok": True,
+        "had_prompt": bool(has_prompt),
+        "had_images": bool(has_images),
+        "cleared_prompt": cleared_prompt,
+        "cleared_images": cleared_images,
+        "was_clean": was_clean
+    }
+
 def wait_for_seedance_upload_and_button_ready(driver, min_wait: float = 5.0, max_timeout: float = 30.0) -> bool:
     """
     Waits after attaching reference image(s):

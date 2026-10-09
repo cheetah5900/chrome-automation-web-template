@@ -8310,6 +8310,15 @@ def api_seedance_debug_step(req: SeedanceDebugStepRequest) -> dict[str, Any]:
 
         elif step == "all":
             log_steps = []
+
+            # Pre-flight check: Verify composer is empty, clear leftover images/prompt if present
+            from app.seedance import ensure_clean_composer
+            clean_status = ensure_clean_composer(driver)
+            if clean_status.get("cleared_images"):
+                log_steps.append("Cleared previous images")
+            if clean_status.get("cleared_prompt"):
+                log_steps.append("Cleared previous prompt")
+
             if req.model:
                 m = set_seedance_model(driver, req.model)
                 log_steps.append(f"Model: {m}")
