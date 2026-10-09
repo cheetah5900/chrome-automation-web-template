@@ -1168,7 +1168,8 @@ def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]
     """
     import re
 
-    pattern = r"^[\s\-\*]*@img(\d+)\s*(?:=|\bis\b|:)\s*([^,:\n]+)"
+    # ตรวจจับเฉพาะตัวเชื่อม '=' เท่านั้น ป้องกันความสับสนจากคำอื่น
+    pattern = r"^[\s\-\*]*@img(\d+)\s*=\s*([^,:\n]+)"
     mapping = {}
     for line in prompt_text.splitlines():
         m = re.search(pattern, line)
@@ -1189,16 +1190,17 @@ def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]
     resolved_tags = {}
     missing_assets = []
     for tag, (clean_name, raw_name) in mapping.items():
-        # 1. Exact base name match (case insensitive)
-        match = next((path for fname, path in all_files if os.path.splitext(fname)[0].lower() == clean_name.lower()), None)
+        clean_lower = clean_name.lower()
+        raw_lower = raw_name.lower()
+
+        # 1. ตรงกับ Base Name พอดี (Case-insensitive)
+        match = next((path for fname, path in all_files if os.path.splitext(fname)[0].strip().lower() == clean_lower), None)
         if not match:
-            # 2. Try raw_name match
-            match = next((path for fname, path in all_files if os.path.splitext(fname)[0].lower() == raw_name.lower()), None)
+            # 2. ตรงกับชื่อดิบพอดี
+            match = next((path for fname, path in all_files if os.path.splitext(fname)[0].strip().lower() == raw_lower), None)
         if not match:
-            # 3. Fuzzy match: all significant words must match (prevents false matches like 'Little Crab' for 'Little Frog')
-            words = [w.lower() for w in re.split(r'[\s\-_]+', clean_name) if len(w) > 2]
-            if words:
-                match = next((path for fname, path in all_files if all(w in fname.lower() for w in words)), None)
+            # 3. ตรวจสอบชื่อเต็มในไฟล์ (เช่น 'Garden Pond Lawn' อยู่ใน 'Location - Garden Pond Lawn.png')
+            match = next((path for fname, path in all_files if clean_lower in os.path.splitext(fname)[0].strip().lower()), None)
 
         if match:
             base_name = os.path.splitext(os.path.basename(match))[0]
@@ -1208,9 +1210,9 @@ def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]
         else:
             missing_assets.append(f"{tag} ({raw_name})")
 
-    # Strict check: all declared image references MUST exist
+    # กฎเหล็ก: หากหาไฟล์ใดไฟล์หนึ่งไม่พบ ต้องหยุดทันที ห้ามดำเนินการต่อเด็ดขาดเพื่อป้องกันการแนบรูปผิด
     if missing_assets:
-        error_msg = f"❌ ขาดไฟล์รูปภาพอ้างอิง: {', '.join(missing_assets)} กรุณาสร้างรูปภาพให้ครบก่อนเริ่มดำเนินการ"
+        error_msg = f"❌ ขาดไฟล์รูปภาพอ้างอิง: {', '.join(missing_assets)} ระบบหยุดทำงานทันทีเพื่อป้องกันการแนบรูปภาพผิด กรุณาสร้างไฟล์ให้ครบก่อน"
         log(f"[Seedance] {error_msg}")
         raise FileNotFoundError(error_msg)
 
