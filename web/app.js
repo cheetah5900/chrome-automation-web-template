@@ -82,7 +82,14 @@ async function jsonFetch(url, options = {}) {
   }
   options.headers = headers;
   const res = await fetch(url, options);
-  const data = await res.json();
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch (e) {
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+    throw e;
+  }
   if (!res.ok) throw new Error(data.detail || data.message || 'Request failed');
   return data;
 }

@@ -57,6 +57,7 @@ from flow_video_generator import (
     get_existing_video_ids,
     retrieve_signed_video_url,
     download_video,
+    clean_browser_download_artifacts,
     sanitize_prompt,
     sanitize_prompt_for_safety,
     ensure_video_settings,
@@ -295,7 +296,7 @@ def run_bulk_video_pipeline(
         log(f"\n🔍 [Phase 3: Filter Audit] Detected {len(real_missed)} scene(s) missed or flagged by policy filters: {[m['scene_num'] for m in real_missed]}")
         log("🚨 [AUTO-RECOVERY] Reloading Google Flow tab to clear any error cards before retry...")
         try:
-            inspect_tab_js(api_base, "window.location.reload()")
+            inspect_tab_js(api_base, f"window.location.href = 'https://flow.google.com/u/1/project/{project_id}';")
             time.sleep(8)
             ensure_video_settings(api_base, aspect=aspect_ratio, duration=6, submode="เฟรม", output_count=1, model="lower priority")
         except Exception as e:
@@ -371,6 +372,13 @@ def run_bulk_video_pipeline(
     if failed_nums:
         log(f"⚠️ Failed/Missed scenes: {failed_nums}")
     log("="*60)
+
+    try:
+        cleaned_total = clean_browser_download_artifacts(max_age_seconds=0)
+        if cleaned_total > 0:
+            log(f"🧹 Purged {cleaned_total} leftover browser download file(s) from ~/Downloads.")
+    except Exception:
+        pass
 
     return {
         "success": len(failed_nums) == 0,

@@ -11,6 +11,7 @@ import subprocess
 import socket
 import sys
 import os
+import shutil
 from urllib.parse import quote_plus
 import websockets
 import asyncio
@@ -7821,6 +7822,10 @@ class SeedanceDebugStepRequest(BaseModel):
     image_path: Optional[str] = None
     image_paths: Optional[list[str]] = None
     prompt_text: Optional[str] = None
+    prompt_file: Optional[str] = None
+    episode_dir: Optional[str] = None
+    character_dir: Optional[str] = None
+    search_dirs: Optional[list[str]] = None
     click_generate: bool = False
     clear_mode: Optional[str] = "both"
 
@@ -8291,8 +8296,13 @@ def api_seedance_debug_step(req: SeedanceDebugStepRequest) -> dict[str, Any]:
         elif step == "prompt":
             if not req.prompt_text or not req.prompt_text.strip():
                 return {"ok": False, "detail": "ข้อความ Prompt ว่างเปล่า กรุณาระบุข้อความก่อน"}
-            res = set_seedance_prompt(driver, req.prompt_text)
-            return {"ok": True, "message": f"ลบข้อความเดิมและวาง Prompt ใหม่สำเร็จ ({len(req.prompt_text.strip())} ตัวอักษร)", "result": res}
+            attached_imgs = req.image_paths or ([req.image_path] if req.image_path and os.path.isfile(req.image_path) else None)
+            if attached_imgs:
+                from app.seedance import set_seedance_prompt_with_mentions
+                res = set_seedance_prompt_with_mentions(driver, req.prompt_text, attached_imgs)
+            else:
+                res = set_seedance_prompt(driver, req.prompt_text)
+            return {"ok": True, "message": f"จำลองการพิมพ์และแท็กรูปภาพสำเร็จ ({len(req.prompt_text.strip())} ตัวอักษร)", "result": res}
 
         elif step == "generate":
             res = click_seedance_generate(driver)
@@ -8309,20 +8319,55 @@ def api_seedance_debug_step(req: SeedanceDebugStepRequest) -> dict[str, Any]:
             if req.duration:
                 set_seedance_duration(driver, req.duration)
                 log_steps.append(f"Duration: {req.duration}s")
-            if req.image_paths:
-                valid_paths = [p for p in req.image_paths if p and os.path.isfile(p)]
+            
+            # 6969 Core Server Asset & Prompt Resolution Logic
+            prompt_raw = req.prompt_text or ""
+            if req.prompt_file and os.path.isfile(req.prompt_file):
+                with open(req.prompt_file, "r", encoding="utf-8") as pf:
+                    prompt_raw = pf.read()
+
+            search_dirs = list(req.search_dirs or [])
+            if req.episode_dir and os.path.isdir(req.episode_dir) and req.episode_dir not in search_dirs:
+                search_dirs.append(req.episode_dir)
+            if req.prompt_file:
+                p_dir = os.path.dirname(os.path.abspath(req.prompt_file))
+                if os.path.isdir(p_dir) and p_dir not in search_dirs:
+                    search_dirs.append(p_dir)
+            if req.character_dir and os.path.isdir(req.character_dir) and req.character_dir not in search_dirs:
+                search_dirs.append(req.character_dir)
+            default_char_dir = "/Users/litarcopperkaikem/Library/CloudStorage/GoogleDrive-cheetah6541@gmail.com/My Drive/Knowledge Vault/Project/AI shorts/Channels/4 - ผักกาดที่ไม่บาดมืออะ - Mascot/6 - Character Sheet"
+            if os.path.isdir(default_char_dir) and default_char_dir not in search_dirs:
+                search_dirs.append(default_char_dir)
+
+            from app.seedance import resolve_and_prepare_seedance_prompt
+            final_prompt, auto_images = resolve_and_prepare_seedance_prompt(prompt_raw, search_dirs)
+
+            # Determine final images to attach
+            attached_imgs = []
+            target_images = req.image_paths or auto_images
+            if target_images:
+                valid_paths = [p for p in target_images if p and os.path.isfile(p)]
                 if valid_paths:
                     set_seedance_images(driver, valid_paths)
-                    log_steps.append(f"Images: {len(valid_paths)} files")
+                    attached_imgs = valid_paths
+                    log_steps.append(f"Images: {len(valid_paths)} files ({', '.join([os.path.basename(p) for p in valid_paths])})")
             elif req.image_path and os.path.isfile(req.image_path):
                 set_seedance_images(driver, [req.image_path])
+                attached_imgs = [req.image_path]
                 log_steps.append(f"Image: {os.path.basename(req.image_path)}")
             elif req.image_path == "clear":
                 clear_seedance_image(driver)
                 log_steps.append("Cleared Image")
-            if req.prompt_text and req.prompt_text.strip():
-                set_seedance_prompt(driver, req.prompt_text)
-                log_steps.append(f"Prompt: {len(req.prompt_text.strip())} chars")
+
+            target_prompt = final_prompt or req.prompt_text or ""
+            if target_prompt and target_prompt.strip():
+                if attached_imgs:
+                    from app.seedance import set_seedance_prompt_with_mentions
+                    set_seedance_prompt_with_mentions(driver, target_prompt, attached_imgs)
+                    log_steps.append(f"Prompt (with {len(attached_imgs)} native @mentions): {len(target_prompt.strip())} chars")
+                else:
+                    set_seedance_prompt(driver, target_prompt)
+                    log_steps.append(f"Prompt: {len(target_prompt.strip())} chars")
             if req.click_generate:
                 click_seedance_generate(driver)
                 log_steps.append("Submitted!")

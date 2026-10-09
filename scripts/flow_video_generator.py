@@ -159,7 +159,9 @@ def verify_account_and_project(api_base: str, project_id: str = DEFAULT_PROJECT_
         else:
             log(f"Google Account verified: {expected_email}")
 
-        if project_id not in url or "/edit/" in url:
+        expected_root = f"/project/{project_id}"
+        clean_url = url.split("?")[0].rstrip("/")
+        if not clean_url.endswith(expected_root):
             log(f"Current page ({url}) is not project root {project_id}. Navigating...")
             nav_js = f"window.location.href = 'https://flow.google.com/u/1/project/{project_id}';"
             inspect_tab_js(api_base, nav_js)
@@ -242,6 +244,12 @@ def sanitize_prompt_for_safety(prompt: str, tier: int = 1) -> str:
         (r"\bweapon\b", "tool"),
         (r"\bgun\b", "device"),
         (r"\bknife\b", "prop"),
+        # Prominent people & story specific names
+        (r"\bAkkharadet\b", "the wealthy businessman"),
+        (r"\bakkharadet\b", "the wealthy businessman"),
+        (r"\bนายอัครเดช\b", "ชายผู้มีฐานะ"),
+        (r"\bเสี่ยอัครเดช\b", "ชายผู้มีฐานะ"),
+        (r"\bล้มละลาย\b", "เดือดร้อน"),
         # Thai sensitive terms
         ("ผมของหนู", "ผมของฉัน"),
         ("แตะต้องตัว", "เข้าใกล้"),
@@ -572,7 +580,34 @@ def clear_prompt_box_completely(api_base: str) -> int:
         inspect_tab_js(api_base, js)
         time.sleep(0.4)
         rem = inspect_tab_js(api_base, '(() => document.querySelectorAll("flow-prompt-box .chip-image, flow-prompt-box flow-image-ingredient-chip img").length)()')
+    clear_error_cards_from_board(api_base)
     return rem or 0
+
+def clear_error_cards_from_board(api_base: str) -> int:
+    """Finds and clicks Delete on any lingering flow-error-tile elements to prevent false failure alarms."""
+    js = """(() => {
+        let deleted = 0;
+        const errorCards = Array.from(document.querySelectorAll('flow-error-tile, [class*="error-tile"]'));
+        for (const ec of errorCards) {
+            const delBtn = Array.from(ec.querySelectorAll('button')).find(b => {
+                const label = (b.getAttribute('aria-label') || b.innerText || '').toLowerCase();
+                return label.includes('delete') || label.includes('ลบ');
+            });
+            if (delBtn) {
+                delBtn.click();
+                deleted++;
+            }
+        }
+        return deleted;
+    })()"""
+    try:
+        res = inspect_tab_js(api_base, js, timeout=10)
+        if res:
+            log(f"Cleared {res} lingering error cards from Google Flow board.")
+            time.sleep(0.5)
+        return res or 0
+    except Exception:
+        return 0
 
 def attach_start_frame(api_base: str, file_name: str, project_id: str = None, image_path: str = None, clear: bool = True) -> bool:
     """Attaches an image matching file_name (e.g. 'EP01 - Scene 05') into Google Flow prompt box.
@@ -645,7 +680,7 @@ def attach_start_frame(api_base: str, file_name: str, project_id: str = None, im
             const popover = document.querySelector('flow-add-menu-popover-content');
             if (!popover) return {{ ok: false, error: 'popover not open' }};
             const items = Array.from(popover.querySelectorAll('button.asset-item, flow-add-menu-asset-item, .asset-item'));
-            const match = items.slice().reverse().find(el => {{
+            const match = items.find(el => {{
                 const t = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
                 return t.includes(targetBase) || t.includes(targetFull);
             }});
@@ -917,20 +952,39 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
             window._hooked = true;
             const origFetch = window.fetch;
             window.fetch = async function(...args) {{
-                if (args[0] && typeof args[0] === 'string' && args[0].includes('flow-content.google/video/')) {{
-                    window._intercepted.push(args[0]);
-                }}
+                try {{
+                    let u = '';
+                    if (typeof args[0] === 'string') u = args[0];
+                    else if (args[0] && typeof args[0].url === 'string') u = args[0].url;
+                    if (u && u.includes('flow-content.google/video/')) {{
+                        window._intercepted.push(u);
+                    }}
+                }} catch (e) {{}}
                 return origFetch.apply(this, args);
             }};
+        }}
+
+        function safeGoBack() {{
+            const backBtn = document.querySelector('button.back-button, button[aria-label*="Back button"], button[aria-label*="Back"], button[aria-label*="ย้อนกลับ"]') ||
+                            Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
+            if (backBtn) {{
+                backBtn.click();
+            }} else if (window.location.pathname.includes('/edit/')) {{
+                window.history.back();
+            }}
         }}
 
         const backdrop = document.querySelector('.cdk-overlay-backdrop');
         if (backdrop) backdrop.click();
 
-        // If currently in an edit view, return to gallery first
-        if (window.location.pathname.includes('/edit/')) {{
-            window.history.back();
+        // If currently in an edit or character view, return to gallery first
+        if (window.location.pathname.includes('/edit/') || window.location.pathname.includes('/character/')) {{
+            safeGoBack();
             await new Promise(r => setTimeout(r, 600));
+            if (window.location.pathname.includes('/character/')) {{
+                window.location.href = window.location.href.split('/character/')[0];
+                await new Promise(r => setTimeout(r, 1500));
+            }}
         }}
 
         const allTiles = Array.from(document.querySelectorAll('flow-video-tile'));
@@ -993,13 +1047,14 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
                 for (const ew of expectedWords) {{
                     if (modalWords.has(ew)) overlapCount++;
                 }}
-                const isMatch = cleanModal.includes(cleanExpected.slice(0, 40)) ||
+                const isMatch = (editMid && targetMid && editMid === targetMid) ||
+                                cleanModal.includes(cleanExpected.slice(0, 40)) ||
                                 cleanExpected.includes(cleanModal.slice(0, 40)) ||
-                                (expectedWords.length > 0 && (overlapCount / expectedWords.length) >= 0.45);
+                                (expectedWords.length > 0 && (overlapCount / expectedWords.length) >= 0.35);
 
                 if (!isMatch) {{
-                    // Prompt mismatch: return to gallery and inspect next tile
-                    window.history.back();
+                    // Prompt mismatch: return to gallery safely and inspect next tile
+                    safeGoBack();
                     await new Promise(r => setTimeout(r, 500));
                     continue;
                 }}
@@ -1015,24 +1070,27 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
                     .find(b => (b.innerText || '').includes('720p') || (b.innerText || '').includes('Original size'));
                 if (p720) {{
                     p720.click();
-                    await new Promise(r => setTimeout(r, 1400));
                 }}
             }}
 
-            // 4. Extract intercepted signed URL
+            // 4. Poll for intercepted signed URL (up to 3.5s)
             let signedUrl = '';
-            const raw = window._intercepted || [];
-            for (let i = raw.length - 1; i >= 0; i--) {{
-                const u = raw[i];
-                if (typeof u === 'string' && u.startsWith('https://flow-content.google/video/')) {{
-                    signedUrl = u;
-                    break;
+            for (let w = 0; w < 35; w++) {{
+                const raw = window._intercepted || [];
+                for (let i = raw.length - 1; i >= 0; i--) {{
+                    const u = raw[i];
+                    if (typeof u === 'string' && u.includes('flow-content.google/video/')) {{
+                        signedUrl = u;
+                        break;
+                    }}
                 }}
+                if (signedUrl) break;
+                await new Promise(r => setTimeout(r, 100));
             }}
 
-            // 5. Navigate back to gallery
-            window.history.back();
-            await new Promise(r => setTimeout(r, 500));
+            // 5. Navigate safely back to gallery
+            safeGoBack();
+            await new Promise(r => setTimeout(r, 600));
 
             if (signedUrl) {{
                 return {{
@@ -1046,9 +1104,9 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
             }}
         }}
 
-        // Fallback: If modal click didn't yield URL, try More options on first tile in gallery
-        const firstTile = allTiles[0];
-        const moreBtn = firstTile.querySelector('button[aria-label*="More"], button[aria-label*="ตัวเลือก"]');
+        // Fallback: If modal click didn't yield URL, try More options on candidate or first tile in gallery
+        const fallbackTile = (candidateTiles.length && candidateTiles[0].tile) ? candidateTiles[0].tile : allTiles[0];
+        const moreBtn = fallbackTile ? fallbackTile.querySelector('button[aria-label*="More"], button[aria-label*="ตัวเลือก"]') : null;
         if (moreBtn) {{
             moreBtn.click();
             await new Promise(r => setTimeout(r, 400));
@@ -1059,16 +1117,20 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
                 const p720 = Array.from(document.querySelectorAll('.mat-mdc-menu-content button, [role="menuitem"]')).find(b => (b.innerText || '').includes('720p') || (b.innerText || '').includes('Original size'));
                 if (p720) {{
                     p720.click();
-                    await new Promise(r => setTimeout(r, 1200));
+                    for (let w = 0; w < 35; w++) {{
+                        const raw = window._intercepted || [];
+                        for (let i = raw.length - 1; i >= 0; i--) {{
+                            const u = raw[i];
+                            if (typeof u === 'string' && u.includes('flow-content.google/video/')) {{
+                                return {{ success: true, url: u, fallback: true }};
+                            }}
+                        }}
+                        await new Promise(r => setTimeout(r, 100));
+                    }}
                 }}
             }}
-            const raw = window._intercepted || [];
-            for (let i = raw.length - 1; i >= 0; i--) {{
-                const u = raw[i];
-                if (typeof u === 'string' && u.startsWith('https://flow-content.google/video/')) {{
-                    return {{ success: true, url: u, fallback: true }};
-                }}
-            }}
+            const backdrops = Array.from(document.querySelectorAll('.cdk-overlay-backdrop'));
+            backdrops.forEach(b => b.click());
         }}
 
         return {{ error: 'No signed URL captured from modal or menu' }};
@@ -1081,13 +1143,85 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
             prompt_snip = res.get("modalPrompt", "")[:50]
             log(f"Successfully obtained Signed CDN URL (verified_in_modal={verified}, prompt={prompt_snip!r}): {cdn_url[:75]}...")
             return cdn_url
+        if isinstance(res, dict) and res.get("mediaId") and not str(res.get("mediaId")).startswith("http") and not str(res.get("mediaId")).startswith("tile_"):
+            real_mid = res["mediaId"]
+            log(f"Extracted real video UUID from modal: {real_mid}. Trying as29s RPC...")
+            rpc_url = _execute_as29s_rpc(api_base, real_mid)
+            if rpc_url:
+                return rpc_url
     except Exception as e:
         log(f"Notice during UI modal download intercept: {e}")
     finally:
         try:
-            inspect_tab_js(api_base, "(() => { if (window.location.pathname.includes('/edit/')) { window.history.back(); } })()")
+            inspect_tab_js(api_base, """(() => {
+                if (window.location.pathname.includes('/edit/') || window.location.pathname.includes('/character/')) {
+                    const backBtn = document.querySelector('button.back-button, button[aria-label*="Back button"], button[aria-label*="Back"], button[aria-label*="ย้อนกลับ"]') ||
+                                    Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
+                    if (backBtn) backBtn.click();
+                    else window.location.href = window.location.href.split('/edit/')[0].split('/character/')[0];
+                }
+            })()""")
         except Exception:
             pass
+    return ""
+
+def _execute_as29s_rpc(api_base: str, media_id: str) -> str:
+    """Executes as29s batchexecute RPC to obtain signed CDN video URL for a given media UUID."""
+    if not media_id or media_id.startswith("tile_") or media_id.startswith("http"):
+        return ""
+    rpc_js = """(async () => {
+        const wiz = globalThis.WIZ_global_data || {};
+        const at = wiz.SNlM0e;
+        const sid = wiz.FdrFJe;
+        const bl = wiz.cfb2h;
+        const reqid = Math.floor(Math.random() * 900000) + 100000;
+        const prefix = (window.location.pathname.match(/^\\/u\\/\\d+/) || [""])[0];
+        const freqStr = JSON.stringify([[["as29s", JSON.stringify(["__MEDIA_ID__"]), null, "generic"]]]);
+        const url = `${prefix}/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=as29s&source-path=${encodeURIComponent(window.location.pathname)}&f.sid=${encodeURIComponent(sid || "")}&bl=${encodeURIComponent(bl || "")}&_reqid=${reqid}&rt=c`;
+        const resp = await fetch(url, {
+            method: "POST",
+            credentials: "include",
+            headers: { "content-type": "application/x-www-form-urlencoded;charset=UTF-8", "x-same-domain": "1" },
+            body: new URLSearchParams({ "f.req": freqStr, at })
+        });
+        const text = await resp.text();
+        const lines = text.split("\\n");
+        for (const line of lines) {
+            if (!line.trim() || line.startsWith(")]}'")) continue;
+            try {
+                const parsed = JSON.parse(line);
+                if (Array.isArray(parsed)) {
+                    for (const item of parsed) {
+                        if (item && item[1] === "as29s" && typeof item[2] === "string") {
+                            const inner = JSON.parse(item[2]);
+                            function findVideoUrl(obj) {
+                                if (typeof obj === "string" && obj.startsWith("https://flow-content.google/video/")) {
+                                    return obj;
+                                }
+                                if (Array.isArray(obj)) {
+                                    for (const x of obj) {
+                                        const res = findVideoUrl(x);
+                                        if (res) return res;
+                                    }
+                                }
+                                return null;
+                            }
+                            const found = findVideoUrl(inner);
+                            if (found) return found;
+                        }
+                    }
+                }
+            } catch (e) {}
+        }
+        return null;
+    })()""".replace("__MEDIA_ID__", media_id)
+
+    for attempt in range(3):
+        video_url = inspect_tab_js(api_base, rpc_js)
+        if video_url:
+            log(f"Signed CDN Video URL obtained successfully via as29s RPC: {video_url[:80]}...")
+            return video_url
+        time.sleep(1.2)
     return ""
 
 def retrieve_signed_video_url(api_base: str, media_id: str, prompt: str = "") -> str:
@@ -1102,64 +1236,32 @@ def retrieve_signed_video_url(api_base: str, media_id: str, prompt: str = "") ->
         return ui_url
 
     # 2. Fallback: as29s batchexecute RPC
-    if media_id and not media_id.startswith("tile_"):
+    if media_id and not media_id.startswith("tile_") and not media_id.startswith("http"):
         log(f"Trying fallback as29s batchexecute RPC for {media_id}...")
-        rpc_js = """(async () => {
-            const wiz = globalThis.WIZ_global_data || {};
-            const at = wiz.SNlM0e;
-            const sid = wiz.FdrFJe;
-            const bl = wiz.cfb2h;
-            const reqid = Math.floor(Math.random() * 900000) + 100000;
-            const prefix = (window.location.pathname.match(/^\\/u\\/\\d+/) || [""])[0];
-            const freqStr = JSON.stringify([[["as29s", JSON.stringify(["__MEDIA_ID__"]), null, "generic"]]]);
-            const url = `${prefix}/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=as29s&source-path=${encodeURIComponent(window.location.pathname)}&f.sid=${encodeURIComponent(sid || "")}&bl=${encodeURIComponent(bl || "")}&_reqid=${reqid}&rt=c`;
-            const resp = await fetch(url, {
-                method: "POST",
-                credentials: "include",
-                headers: { "content-type": "application/x-www-form-urlencoded;charset=UTF-8", "x-same-domain": "1" },
-                body: new URLSearchParams({ "f.req": freqStr, at })
-            });
-            const text = await resp.text();
-            const lines = text.split("\\n");
-            for (const line of lines) {
-                if (!line.trim() || line.startsWith(")]}'")) continue;
-                try {
-                    const parsed = JSON.parse(line);
-                    if (Array.isArray(parsed)) {
-                        for (const item of parsed) {
-                            if (item && item[1] === "as29s" && typeof item[2] === "string") {
-                                const inner = JSON.parse(item[2]);
-                                function findVideoUrl(obj) {
-                                    if (typeof obj === "string" && obj.startsWith("https://flow-content.google/video/")) {
-                                        return obj;
-                                    }
-                                    if (Array.isArray(obj)) {
-                                        for (const x of obj) {
-                                            const res = findVideoUrl(x);
-                                            if (res) return res;
-                                        }
-                                    }
-                                    return null;
-                                }
-                                const found = findVideoUrl(inner);
-                                if (found) return found;
-                            }
-                        }
-                    }
-                } catch (e) {}
-            }
-            return null;
-        })()""".replace("__MEDIA_ID__", media_id)
-
-        for attempt in range(3):
-            video_url = inspect_tab_js(api_base, rpc_js)
-            if video_url:
-                log(f"Signed CDN Video URL obtained successfully via as29s RPC: {video_url[:80]}...")
-                return video_url
-            time.sleep(1.2)
+        rpc_url = _execute_as29s_rpc(api_base, media_id)
+        if rpc_url:
+            return rpc_url
 
     error_exit(f"Failed to retrieve signed CDN video URL for media ID: {media_id}")
     return ""
+
+def clean_browser_download_artifacts(max_age_seconds: int = 1800) -> int:
+    """Purges duplicate temporary Flow MP4 downloads from ~/Downloads created by UI button clicks."""
+    dl_dir = os.path.expanduser("~/Downloads")
+    if not os.path.exists(dl_dir):
+        return 0
+    now = time.time()
+    deleted = 0
+    for fname in os.listdir(dl_dir):
+        if fname.endswith(".mp4") and re.search(r'_\d{14}\.mp4$', fname):
+            fpath = os.path.join(dl_dir, fname)
+            try:
+                if os.path.isfile(fpath) and (now - os.path.getmtime(fpath) < max_age_seconds or max_age_seconds == 0):
+                    os.remove(fpath)
+                    deleted += 1
+            except Exception:
+                pass
+    return deleted
 
 def download_video(video_url: str, output_path: str) -> int:
     """Downloads the MP4 video to the target filesystem path."""
@@ -1173,6 +1275,12 @@ def download_video(video_url: str, output_path: str) -> int:
         f.write(resp.read())
     size_bytes = os.path.getsize(output_path)
     log(f"Download complete! File size: {size_bytes:,} bytes ({size_bytes / (1024*1024):.2f} MB)")
+    try:
+        cleaned = clean_browser_download_artifacts()
+        if cleaned > 0:
+            log(f"  🧹 Cleaned {cleaned} temporary browser download artifact(s) from ~/Downloads")
+    except Exception:
+        pass
     return size_bytes
 
 def dispatch_video_flow(
@@ -1258,25 +1366,44 @@ def verify_tile_full_prompt_and_back(api_base: str, media_id: str, prompt_cache:
             }}
         }}
 
-        // Always navigate back to gallery
-        window.history.back();
-        await new Promise(r => setTimeout(r, 500));
+        const m = window.location.pathname.match(/\/edit\/([0-9a-fA-F-]+)/);
+        const uuid = m ? m[1] : "";
 
-        return {{ success: true, media_id: targetMid, fullPrompt: fullPrompt }};
+        // Always navigate back to gallery
+        const backBtn = document.querySelector('button.back-button, button[aria-label*="Back button"], button[aria-label*="Back"], button[aria-label*="ย้อนกลับ"]') ||
+                        Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
+        if (backBtn) {{
+            backBtn.click();
+        }} else {{
+            window.history.back();
+        }}
+        await new Promise(r => setTimeout(r, 600));
+
+        return {{ success: true, media_id: targetMid, real_uuid: uuid, fullPrompt: fullPrompt }};
     }})()"""
     try:
         res = inspect_tab_js(api_base, js_verify, timeout=25)
         if isinstance(res, dict) and res.get("success"):
             fp = res.get("fullPrompt", "")
-            prompt_cache[media_id] = fp
-            return fp
+            real_uuid = res.get("real_uuid", "")
+            prompt_cache[media_id] = (fp, real_uuid)
+            return fp, real_uuid
     except Exception as e:
         log(f"Notice during tile click & verify: {e}")
         try:
-            inspect_tab_js(api_base, "(() => { if (window.location.pathname.includes('/edit/')) window.history.back(); })()")
+            inspect_tab_js(api_base, """(() => {
+                if (window.location.pathname.includes('/edit/') || window.location.pathname.includes('/character/')) {
+                    const backBtn = document.querySelector('button.back-button, button[aria-label*="Back button"], button[aria-label*="Back"], button[aria-label*="ย้อนกลับ"]') ||
+                                    Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
+                    if (backBtn) backBtn.click();
+                    else window.location.href = window.location.href.split('/edit/')[0].split('/character/')[0];
+                }
+            })()""")
         except Exception:
             pass
-    return ""
+    if media_id in prompt_cache and isinstance(prompt_cache[media_id], tuple):
+        return prompt_cache[media_id]
+    return "", ""
 
 def _match_video_tiles_to_scenes(scenes: list, new_tiles: list, api_base: str = DEFAULT_API_BASE) -> list:
     """Matches newly generated video tiles to scene items:
@@ -1349,18 +1476,25 @@ def _match_video_tiles_to_scenes(scenes: list, new_tiles: list, api_base: str = 
             log(f"  🔍 Checking Scene {sc_num:02d} candidate Tile {mid[:8]} (Jaccard={score:.1f}, title={tl_title!r})...")
             
             # Click tile to make sure and read full prompt, then go back
-            full_prompt = verify_tile_full_prompt_and_back(api_base, mid, prompt_cache)
+            full_prompt, real_uuid = verify_tile_full_prompt_and_back(api_base, mid, prompt_cache)
+            if real_uuid:
+                tl["media_id"] = real_uuid
             clean_tl = re.sub(r"\s+", " ", re.sub(r"\([^)]*\)", "", full_prompt)).strip().lower()
 
-            # Check 100% exact match or clean substring match
+            # Check 100% exact match or clean substring match or word overlap (for sanitized prompts)
             is_match = False
             if clean_tl and (clean_sc == clean_tl or (len(clean_sc) > 30 and (clean_sc in clean_tl or clean_tl in clean_sc))):
                 is_match = True
+            elif clean_tl and clean_sc:
+                sc_words = set(w for w in re.findall(r"[a-zA-Z]{4,}", clean_sc)) - STOPWORDS
+                tl_words = set(w for w in re.findall(r"[a-zA-Z]{4,}", clean_tl)) - STOPWORDS
+                if sc_words and tl_words and (len(sc_words.intersection(tl_words)) / len(sc_words)) >= 0.35:
+                    is_match = True
             elif not clean_tl and score >= 20.0:
                 is_match = True
 
             if is_match:
-                log(f"  ✅ [Verified via Click & Back] Scene {sc_num:02d} confirmed with Tile {mid[:8]}")
+                log(f"  ✅ [Verified via Click & Back] Scene {sc_num:02d} confirmed with Tile {tl['media_id'][:8]}")
                 matched.append((sc, tl))
                 used_scenes.add(i)
                 used_tiles.add(j)
@@ -1504,13 +1638,18 @@ def monitor_video_batch(
             log(f"Warning: failure text detected: {failure_text}")
             last_failure_text = failure_text
             if failure_text and ('unusual activity' in str(failure_text).lower() or 'browser extensions' in str(failure_text).lower()):
-                log("🚨 [AUTO-RECOVERY] Unusual Activity detected in video batch! Auto-reloading Flow tab and cooling down 8s...")
-                try:
-                    http_post(f"{api_base}/api/flow/reload-flow-tab", {}, timeout=15)
-                    time.sleep(8)
-                except Exception as e:
-                    log(f"⚠️ Reload tab failed: {e}")
-                break
+                if pending_count == 0 and (has_seen_pending or (time.time() - start_time > 20.0)):
+                    log("🚨 [AUTO-RECOVERY] Unusual Activity confirmed (queue settled & empty)! Auto-reloading Flow tab and cooling down 8s...")
+                    try:
+                        http_post(f"{api_base}/api/flow/reload-flow-tab", {}, timeout=15)
+                        time.sleep(8)
+                    except Exception as e:
+                        log(f"⚠️ Reload tab failed: {e}")
+                    break
+                else:
+                    log(f"  Notice: 'Unusual activity' warning detected (pending={pending_count}, elapsed={time.time()-start_time:.1f}s). Continuing to monitor...")
+
+        time.sleep(3)
 
     tiles = poll_status.get("tiles") or []
     new_tiles = [t for t in tiles if t["media_id"] not in seen_ids]

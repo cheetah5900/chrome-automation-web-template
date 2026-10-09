@@ -308,45 +308,87 @@ def resolve_lakorn_character_sheets(story_path: str, ep_num: int, scene_num: int
                 rel_path = m.group(2).strip()
                 ref_map[c_name] = rel_path
 
-    # 2. Check scene characters in 4 - Character Each Scene
+    # 2. Priority 1: Check @img tags in 4 - Image Prompt (matches @img1, @img2 in exact order)
     ep_str = f"EP{ep_num:02d}"
-    char_scene_dir = os.path.join(story_path, "4 - Character Each Scene", ep_str)
     scene_char_names = []
-    if os.path.isdir(char_scene_dir):
-        # find matching file
-        for fname in os.listdir(char_scene_dir):
+    prompt_dir = os.path.join(story_path, "4 - Image Prompt", ep_str)
+    if os.path.isdir(prompt_dir):
+        for fname in os.listdir(prompt_dir):
             if re.search(rf"(?:Scene\s*0*{scene_num}(?:\D|$)|^0*{scene_num}\s*-)", fname, re.IGNORECASE):
-                filepath = os.path.join(char_scene_dir, fname)
-                with open(filepath, "r", encoding="utf-8") as f:
-                    content = f.read()
-                    for c_name, rel_path in ref_map.items():
-                        c_base = os.path.splitext(os.path.basename(rel_path))[0]
-                        char_root = c_base.split(' - ')[0]
-                        if c_name.lower() in content.lower() or c_base.lower() in content.lower() or char_root.lower() in content.lower():
-                            if rel_path not in [ref_map.get(x) for x in scene_char_names]:
-                                scene_char_names.append(c_name)
+                p_file = os.path.join(prompt_dir, fname)
+                try:
+                    with open(p_file, "r", encoding="utf-8") as pf:
+                        first_line = pf.readline().strip()
+                        if "@img" in first_line:
+                            img_matches = re.findall(r'@img\d+\s*=\s*([^,\n]+)', first_line)
+                            for c_cand in img_matches:
+                                c_cand = c_cand.strip()
+                                if c_cand:
+                                    scene_char_names.append(c_cand)
+                except Exception:
+                    pass
                 break
+
+    # 3. Priority 2: Read 4 - Character Each Scene LINE BY LINE (preserving exact character order)
+    if not scene_char_names:
+        char_scene_dir = os.path.join(story_path, "4 - Character Each Scene", ep_str)
+        if os.path.isdir(char_scene_dir):
+            for fname in os.listdir(char_scene_dir):
+                if re.search(rf"(?:Scene\s*0*{scene_num}(?:\D|$)|^0*{scene_num}\s*-)", fname, re.IGNORECASE):
+                    filepath = os.path.join(char_scene_dir, fname)
+                    try:
+                        with open(filepath, "r", encoding="utf-8") as f:
+                            for line in f:
+                                c_line = line.strip()
+                                if c_line and not c_line.startswith("#"):
+                                    scene_char_names.append(c_line)
+                    except Exception:
+                        pass
+                    break
 
     # If no specific characters found in scene file, default to main characters in ref map
     if not scene_char_names:
         scene_char_names = list(ref_map.keys())[:2]
 
-    # 3. Resolve absolute paths to Character Sheet images
+    # 4. Resolve absolute paths to Character Sheet images in the EXACT order matching @img
     found_paths = []
     channel_root = os.path.dirname(os.path.abspath(story_path))
+    seen_paths = set()
+
     for c_name in scene_char_names:
-        rel = ref_map.get(c_name)
+        rel = None
+        for k, v in ref_map.items():
+            if k.lower() == c_name.lower():
+                rel = v
+                break
+        if not rel:
+            for k, v in ref_map.items():
+                if c_name.lower() in k.lower():
+                    rel = v
+                    break
+        if not rel:
+            for k, v in ref_map.items():
+                c_base = os.path.splitext(os.path.basename(v))[0]
+                char_root = c_base.split(' - ')[0]
+                if c_name.lower() in c_base.lower() or char_root.lower() in c_name.lower():
+                    rel = v
+                    break
         if not rel:
             continue
-        # Check relative to channel_root
+
         cand1 = os.path.join(channel_root, rel)
         cand2 = os.path.join(story_path, rel)
+        target_path = None
         if os.path.isfile(cand1):
-            found_paths.append(cand1)
+            target_path = cand1
         elif os.path.isfile(cand2):
-            found_paths.append(cand2)
+            target_path = cand2
 
-    return found_paths[:2]  # Flow allows 1-2 clean chips
+        if target_path and target_path not in seen_paths:
+            seen_paths.add(target_path)
+            found_paths.append(target_path)
+
+    return found_paths[:3]  # Flow allows 1-3 clean chips
 
 
 def load_lakorn_scenes(story_path: str, ep_num: int, aspect_ratio: str) -> Dict[int, Dict]:

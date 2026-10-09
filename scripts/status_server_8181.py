@@ -47,7 +47,12 @@ def load_state() -> Dict[str, Any]:
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                state = json.load(f)
+                if "fixing_images" not in state:
+                    state["fixing_images"] = dict(state.get("fixing_scenes", {})) if isinstance(state.get("fixing_scenes"), dict) else {}
+                if "fixing_videos" not in state:
+                    state["fixing_videos"] = {}
+                return state
         except Exception as e:
             logger.error("Error reading state file: %s", e)
     return {
@@ -59,6 +64,8 @@ def load_state() -> Dict[str, Any]:
         "current_status": "IDLE",  # IDLE, RUNNING, FIXING, COMPLETED, ERROR
         "fixing_scene": None,
         "fixing_scenes": {},
+        "fixing_images": {},
+        "fixing_videos": {},
         "failed_scenes": [],
         "generating_scenes": [],
         "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -208,17 +215,41 @@ def get_story_scenes_info(story_num: int, ep_str: str, state: Optional[Dict[str,
 
     # Resolve fixing scenes for this specific story and episode
     story_ep_key = f"{story_num}_{ep_str}"
-    raw_fixing = state.get("fixing_scenes", {})
-    fixing_scenes_list = []
-    if isinstance(raw_fixing, dict):
-        fixing_scenes_list = raw_fixing.get(story_ep_key, [])
-    elif isinstance(raw_fixing, list):
-        fixing_scenes_list = raw_fixing
+    
+    # Image fixing set
+    raw_fixing_images = state.get("fixing_images", {})
+    fixing_images_list = []
+    if isinstance(raw_fixing_images, dict):
+        fixing_images_list = raw_fixing_images.get(story_ep_key, [])
+    elif isinstance(raw_fixing_images, list):
+        fixing_images_list = raw_fixing_images
 
-    fixing_scenes_set = set(int(x) for x in fixing_scenes_list if str(x).isdigit())
+    # Video fixing set
+    raw_fixing_videos = state.get("fixing_videos", {})
+    fixing_videos_list = []
+    if isinstance(raw_fixing_videos, dict):
+        fixing_videos_list = raw_fixing_videos.get(story_ep_key, [])
+    elif isinstance(raw_fixing_videos, list):
+        fixing_videos_list = raw_fixing_videos
+
+    # Fallback to legacy fixing_scenes if both image and video lists are empty
+    if not fixing_images_list and not fixing_videos_list:
+        raw_fixing = state.get("fixing_scenes", {})
+        if isinstance(raw_fixing, dict):
+            legacy_list = raw_fixing.get(story_ep_key, [])
+        elif isinstance(raw_fixing, list):
+            legacy_list = raw_fixing
+        else:
+            legacy_list = []
+        fixing_images_list = list(legacy_list)
+        fixing_videos_list = list(legacy_list)
+
+    fixing_images_set = set(int(x) for x in fixing_images_list if str(x).isdigit())
+    fixing_videos_set = set(int(x) for x in fixing_videos_list if str(x).isdigit())
+
     if state.get("fixing_scene") is not None and int(state.get("story", 0)) == story_num and state.get("ep") == ep_str:
         try:
-            fixing_scenes_set.add(int(state.get("fixing_scene")))
+            fixing_images_set.add(int(state.get("fixing_scene")))
         except (ValueError, TypeError):
             pass
 
@@ -272,6 +303,7 @@ def get_story_scenes_info(story_num: int, ep_str: str, state: Optional[Dict[str,
         img_filename = None
         img_size_kb = 0
         img_mtime = ""
+        img_mtime_epoch = 0
         if os.path.isdir(storyboard_dir):
             for cand in img_candidates:
                 ipath = os.path.join(storyboard_dir, cand)
@@ -281,12 +313,15 @@ def get_story_scenes_info(story_num: int, ep_str: str, state: Optional[Dict[str,
                     st = os.stat(ipath)
                     img_size_kb = round(st.st_size / 1024, 1)
                     img_mtime = datetime.fromtimestamp(st.st_mtime).strftime("%H:%M:%S")
+                    img_mtime_epoch = st.st_mtime
                     break
 
-        is_fixing = (sc_num in fixing_scenes_set)
+        is_fixing_image = (sc_num in fixing_images_set)
+        is_fixing_video = (sc_num in fixing_videos_set)
+        is_fixing = is_fixing_image or is_fixing_video
 
         # Compute image_status
-        if is_fixing:
+        if is_fixing_image:
             image_status = "FIXING"
         elif sc_num in failed_scenes:
             image_status = "FAILED"
@@ -309,6 +344,7 @@ def get_story_scenes_info(story_num: int, ep_str: str, state: Optional[Dict[str,
         vid_filename = None
         vid_size_mb = 0
         vid_mtime = ""
+        vid_mtime_epoch = 0
         if os.path.isdir(video_dir):
             for cand in vid_candidates:
                 vpath = os.path.join(video_dir, cand)
@@ -318,10 +354,19 @@ def get_story_scenes_info(story_num: int, ep_str: str, state: Optional[Dict[str,
                     st = os.stat(vpath)
                     vid_size_mb = round(st.st_size / (1024 * 1024), 2)
                     vid_mtime = datetime.fromtimestamp(st.st_mtime).strftime("%H:%M:%S")
+                    vid_mtime_epoch = st.st_mtime
                     break
 
+        # Compute if video is outdated (storyboard image was updated after the video was generated)
+        is_video_outdated = False
+        if has_image and has_video:
+            if img_mtime_epoch > vid_mtime_epoch + 2:
+                is_video_outdated = True
+        elif has_image and not has_video:
+            is_video_outdated = True
+
         # Compute video_status
-        if is_fixing:
+        if is_fixing_video:
             video_status = "FIXING"
         elif state.get("mode") in ["video", "videos"]:
             if sc_num in failed_scenes:
@@ -344,6 +389,9 @@ def get_story_scenes_info(story_num: int, ep_str: str, state: Optional[Dict[str,
             "scene_num": sc_num,
             "scene_str": sc_str,
             "is_fixing": is_fixing,
+            "is_fixing_image": is_fixing_image,
+            "is_fixing_video": is_fixing_video,
+            "is_video_outdated": is_video_outdated,
             "prompt_preview": prompt_text[:140] + ("..." if len(prompt_text) > 140 else ""),
             "full_prompt": prompt_text,
             "dialogue": dialogue_text,
@@ -366,13 +414,17 @@ def get_story_scenes_info(story_num: int, ep_str: str, state: Optional[Dict[str,
 
     images_done = sum(1 for s in scenes if s["image_status"] == "DONE")
     videos_done = sum(1 for s in scenes if s["video_status"] == "DONE")
+    outdated_videos_count = sum(1 for s in scenes if s.get("is_video_outdated"))
     total = len(scenes)
 
     return {
         "total_expected": total,
         "images_done": images_done,
         "videos_done": videos_done,
-        "fixing_scenes": sorted(list(fixing_scenes_set)),
+        "outdated_videos_count": outdated_videos_count,
+        "fixing_scenes": sorted(list(fixing_images_set | fixing_videos_set)),
+        "fixing_images": sorted(list(fixing_images_set)),
+        "fixing_videos": sorted(list(fixing_videos_set)),
         "scenes": scenes,
     }
 
@@ -420,6 +472,7 @@ def get_status_api(story: Optional[int] = None, ep: Optional[str] = None):
             "total_expected": total_expected,
             "images_done": story_info["images_done"],
             "videos_done": story_info["videos_done"],
+            "outdated_videos_count": story_info.get("outdated_videos_count", 0),
             "image_percent": round((story_info["images_done"] / total_expected * 100), 1) if total_expected > 0 else 0,
             "video_percent": round((story_info["videos_done"] / total_expected * 100), 1) if total_expected > 0 else 0,
             "current_status": state.get("current_status", "IDLE"),
@@ -427,10 +480,14 @@ def get_status_api(story: Optional[int] = None, ep: Optional[str] = None):
             "current_scene": state.get("current_scene"),
             "fixing_scene": state.get("fixing_scene"),
             "fixing_scenes": story_info.get("fixing_scenes", []),
+            "fixing_images": story_info.get("fixing_images", []),
+            "fixing_videos": story_info.get("fixing_videos", []),
             "failed_scenes": state.get("failed_scenes", []),
             "last_updated": state.get("last_updated"),
         },
         "fixing_scenes": story_info.get("fixing_scenes", []),
+        "fixing_images": story_info.get("fixing_images", []),
+        "fixing_videos": story_info.get("fixing_videos", []),
         "scenes": story_info["scenes"],
         "recent_logs": recent_logs,
         "available_stories": list_available_stories(),
@@ -443,7 +500,7 @@ async def update_status_api(request: Request):
     data = await request.json()
     state = load_state()
 
-    for k in ["story", "ep", "mode", "current_scene", "current_action", "current_status", "fixing_scene", "fixing_scenes", "failed_scenes", "generating_scenes", "active_log"]:
+    for k in ["story", "ep", "mode", "current_scene", "current_action", "current_status", "fixing_scene", "fixing_scenes", "fixing_images", "fixing_videos", "failed_scenes", "generating_scenes", "active_log"]:
         if k in data:
             state[k] = data[k]
 
@@ -453,76 +510,146 @@ async def update_status_api(request: Request):
 
 @app.post("/api/fixing/add")
 async def add_fixing_scenes_api(request: Request):
-    """Add scenes to 'กำลังแก้ไข' (FIXING) list for a story and episode."""
+    """Add scenes to 'กำลังแก้ไข' (FIXING) list for a story and episode, separated by image vs video."""
     data = await request.json()
     story = data.get("story")
     ep = data.get("ep", "EP01")
     scenes = data.get("scenes", [])
+    target_type = data.get("type", "image")  # "image", "video", or "both"
     if not story or not scenes:
         return JSONResponse(status_code=400, content={"error": "story and scenes required"})
     
     state = load_state()
+    key = f"{story}_{ep}"
+
+    if "fixing_images" not in state or not isinstance(state["fixing_images"], dict):
+        state["fixing_images"] = {}
+    if "fixing_videos" not in state or not isinstance(state["fixing_videos"], dict):
+        state["fixing_videos"] = {}
     if "fixing_scenes" not in state or not isinstance(state["fixing_scenes"], dict):
         state["fixing_scenes"] = {}
-    
-    key = f"{story}_{ep}"
-    current_set = set(int(x) for x in state["fixing_scenes"].get(key, []) if str(x).isdigit())
-    for s in scenes:
-        try:
-            current_set.add(int(s))
-        except (ValueError, TypeError):
-            pass
-    state["fixing_scenes"][key] = sorted(list(current_set))
+
+    if target_type in ["image", "both"]:
+        img_set = set(int(x) for x in state["fixing_images"].get(key, []) if str(x).isdigit())
+        for s in scenes:
+            try:
+                img_set.add(int(s))
+            except (ValueError, TypeError):
+                pass
+        state["fixing_images"][key] = sorted(list(img_set))
+
+    if target_type in ["video", "both"]:
+        vid_set = set(int(x) for x in state["fixing_videos"].get(key, []) if str(x).isdigit())
+        for s in scenes:
+            try:
+                vid_set.add(int(s))
+            except (ValueError, TypeError):
+                pass
+        state["fixing_videos"][key] = sorted(list(vid_set))
+
+    # Sync union to legacy fixing_scenes
+    union_set = set(state["fixing_images"].get(key, [])) | set(state["fixing_videos"].get(key, []))
+    state["fixing_scenes"][key] = sorted(list(union_set))
+
     save_state(state)
-    return {"success": True, "fixing_scenes": state["fixing_scenes"][key]}
+    return {
+        "success": True, 
+        "fixing_images": state["fixing_images"].get(key, []),
+        "fixing_videos": state["fixing_videos"].get(key, []),
+        "fixing_scenes": state["fixing_scenes"][key]
+    }
 
 
 @app.post("/api/fixing/remove")
 async def remove_fixing_scene_api(request: Request):
-    """Remove a scene from 'กำลังแก้ไข' (mark as passed)."""
+    """Remove a scene from fixing list (mark as passed)."""
     data = await request.json()
     story = data.get("story")
     ep = data.get("ep", "EP01")
     scene = data.get("scene")
+    target_type = data.get("type", "image")  # "image", "video", or "both"
     if not story or scene is None:
         return JSONResponse(status_code=400, content={"error": "story and scene required"})
     
     state = load_state()
+    key = f"{story}_{ep}"
+
+    if "fixing_images" not in state or not isinstance(state["fixing_images"], dict):
+        state["fixing_images"] = {}
+    if "fixing_videos" not in state or not isinstance(state["fixing_videos"], dict):
+        state["fixing_videos"] = {}
     if "fixing_scenes" not in state or not isinstance(state["fixing_scenes"], dict):
         state["fixing_scenes"] = {}
-    
-    key = f"{story}_{ep}"
-    current_set = set(int(x) for x in state["fixing_scenes"].get(key, []) if str(x).isdigit())
-    try:
-        current_set.discard(int(scene))
-    except (ValueError, TypeError):
-        pass
-    state["fixing_scenes"][key] = sorted(list(current_set))
+
+    if target_type in ["image", "both"]:
+        img_set = set(int(x) for x in state["fixing_images"].get(key, []) if str(x).isdigit())
+        try:
+            img_set.discard(int(scene))
+        except (ValueError, TypeError):
+            pass
+        state["fixing_images"][key] = sorted(list(img_set))
+
+    if target_type in ["video", "both"]:
+        vid_set = set(int(x) for x in state["fixing_videos"].get(key, []) if str(x).isdigit())
+        try:
+            vid_set.discard(int(scene))
+        except (ValueError, TypeError):
+            pass
+        state["fixing_videos"][key] = sorted(list(vid_set))
+
+    union_set = set(state["fixing_images"].get(key, [])) | set(state["fixing_videos"].get(key, []))
+    state["fixing_scenes"][key] = sorted(list(union_set))
+
     if state.get("fixing_scene") == int(scene):
         state["fixing_scene"] = None
+
     save_state(state)
-    return {"success": True, "fixing_scenes": state["fixing_scenes"][key]}
+    return {
+        "success": True,
+        "fixing_images": state["fixing_images"].get(key, []),
+        "fixing_videos": state["fixing_videos"].get(key, []),
+        "fixing_scenes": state["fixing_scenes"][key]
+    }
 
 
 @app.post("/api/fixing/clear")
 async def clear_fixing_scenes_api(request: Request):
-    """Clear all fixing scenes for a story and episode (Pass All)."""
+    """Clear fixing scenes for a story and episode (Pass All)."""
     data = await request.json()
     story = data.get("story")
     ep = data.get("ep", "EP01")
+    target_type = data.get("type", "both")  # "image", "video", or "both"
     if not story:
         return JSONResponse(status_code=400, content={"error": "story required"})
     
     state = load_state()
+    key = f"{story}_{ep}"
+
+    if "fixing_images" not in state or not isinstance(state["fixing_images"], dict):
+        state["fixing_images"] = {}
+    if "fixing_videos" not in state or not isinstance(state["fixing_videos"], dict):
+        state["fixing_videos"] = {}
     if "fixing_scenes" not in state or not isinstance(state["fixing_scenes"], dict):
         state["fixing_scenes"] = {}
-    
-    key = f"{story}_{ep}"
-    state["fixing_scenes"][key] = []
+
+    if target_type in ["image", "both"]:
+        state["fixing_images"][key] = []
+    if target_type in ["video", "both"]:
+        state["fixing_videos"][key] = []
+
+    union_set = set(state["fixing_images"].get(key, [])) | set(state["fixing_videos"].get(key, []))
+    state["fixing_scenes"][key] = sorted(list(union_set))
+
     if int(state.get("story", 0)) == int(story) and state.get("ep") == ep:
         state["fixing_scene"] = None
+
     save_state(state)
-    return {"success": True, "fixing_scenes": []}
+    return {
+        "success": True, 
+        "fixing_images": state["fixing_images"].get(key, []),
+        "fixing_videos": state["fixing_videos"].get(key, []),
+        "fixing_scenes": state["fixing_scenes"][key]
+    }
 
 
 @app.get("/api/storyboard-image/{story}/{ep}/{filename}")
@@ -637,10 +764,21 @@ def index_dashboard():
       color: #fda4af;
       border: 1px solid rgba(244, 63, 94, 0.4);
     }
-    .filter-btn-fixing {
+    .filter-btn-fixing,
+    .filter-btn-fixing-image {
       background: rgba(120, 53, 15, 0.4);
       color: #fde68a;
       border: 1px solid rgba(245, 158, 11, 0.4);
+    }
+    .filter-btn-fixing-video {
+      background: rgba(88, 28, 135, 0.4);
+      color: #ddd6fe;
+      border: 1px solid rgba(147, 51, 234, 0.4);
+    }
+    .filter-btn-outdated {
+      background: rgba(180, 83, 9, 0.4);
+      color: #fed7aa;
+      border: 1px solid rgba(249, 115, 22, 0.5);
     }
     .filter-btn-pending {
       background: rgba(30, 41, 59, 0.4);
@@ -678,11 +816,24 @@ def index_dashboard():
       border-color: #fecdd3;
       box-shadow: 0 0 16px rgba(225, 29, 72, 0.6);
     }
-    .filter-btn-fixing.is-active {
+    .filter-btn-fixing.is-active,
+    .filter-btn-fixing-image.is-active {
       background: #d97706;
       color: #ffffff;
       border-color: #fde68a;
       box-shadow: 0 0 16px rgba(217, 119, 6, 0.6);
+    }
+    .filter-btn-fixing-video.is-active {
+      background: #7c3aed;
+      color: #ffffff;
+      border-color: #ddd6fe;
+      box-shadow: 0 0 16px rgba(124, 58, 237, 0.6);
+    }
+    .filter-btn-outdated.is-active {
+      background: #ea580c;
+      color: #ffffff;
+      border-color: #ffedd5;
+      box-shadow: 0 0 16px rgba(234, 88, 12, 0.7);
     }
     .filter-btn-pending.is-active {
       background: #475569;
@@ -873,9 +1024,20 @@ def index_dashboard():
           <span>✕</span> ล้มเหลว (<span id="filterCountFailed">0</span>)
         </button>
 
-        <button id="filterBtn_FIXING" onclick="setTileFilter('FIXING')" 
-                class="filter-btn filter-btn-fixing px-3.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 shadow">
-          <span>⚙️</span> กำลังแก้ไข (<span id="filterCountFixing">0</span>)
+        <button id="filterBtn_FIXING_IMAGE" onclick="setTileFilter('FIXING_IMAGE')" 
+                class="filter-btn filter-btn-fixing-image px-3.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 shadow">
+          <span>🖼️</span> รูปกำลังแก้ (<span id="filterCountFixingImage">0</span>)
+        </button>
+
+        <button id="filterBtn_FIXING_VIDEO" onclick="setTileFilter('FIXING_VIDEO')" 
+                class="filter-btn filter-btn-fixing-video px-3.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 shadow">
+          <span>🎬</span> วิดีโอกำลังแก้ (<span id="filterCountFixingVideo">0</span>)
+        </button>
+
+        <button id="filterBtn_OUTDATED" onclick="setTileFilter('OUTDATED')" 
+                class="filter-btn filter-btn-outdated px-3.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 shadow"
+                title="ฉากที่ภาพสตอรี่บอร์ดสร้างใหม่หลังจากคลิปวิดีโอ (ต้องเจนวิดีโอใหม่)">
+          <span>⚠️</span> วิดีโอต้องทำใหม่ (<span id="filterCountOutdated">0</span>)
         </button>
 
         <button id="filterBtn_PENDING" onclick="setTileFilter('PENDING')" 
@@ -1003,10 +1165,19 @@ def index_dashboard():
   </div>
 
   <script>
-    // Read saved view mode from localStorage
+    // Read saved view mode and filter from localStorage
     const savedMode = localStorage.getItem('flow_status_mode');
     let currentMode = (savedMode === 'STORYBOARD' || savedMode === 'VIDEO') ? savedMode : 'VIDEO';
-    let currentFilter = 'ALL';
+    const validFilters = ['ALL', 'DONE', 'ACTIVE', 'FAILED', 'FIXING_IMAGE', 'FIXING_VIDEO', 'OUTDATED', 'PENDING'];
+    const savedFilter = localStorage.getItem('flow_status_filter');
+    let currentFilter = validFilters.includes(savedFilter) ? savedFilter : 'ALL';
+
+    // Normalize filter for current mode: รูปที่กำลังแก้ -> โหมดรูป, วิดีโอที่กำลังแก้ & วิดีโอต้องทำใหม่ -> โหมดวิดีโอ
+    if (currentMode === 'STORYBOARD' && (currentFilter === 'FIXING_VIDEO' || currentFilter === 'OUTDATED')) {
+      currentFilter = 'FIXING_IMAGE';
+    } else if (currentMode === 'VIDEO' && currentFilter === 'FIXING_IMAGE') {
+      currentFilter = 'FIXING_VIDEO';
+    }
     let cachedScenes = [];
 
     // Read saved story and episode from localStorage
@@ -1041,6 +1212,9 @@ def index_dashboard():
       }
     }
 
+    // Set initial filter buttons highlight and visibility immediately
+    updateFilterButtonsUI();
+
     let availableStoriesCache = [];
 
     async function fetchStatus() {
@@ -1064,28 +1238,59 @@ def index_dashboard():
         boxImg.classList.remove('opacity-60');
         boxVid.classList.remove('ring-2', 'ring-indigo-400', 'bg-indigo-950/30');
         boxVid.classList.add('opacity-60');
+
+        // รูปที่กำลังแก้ อยู่แค่โหมดรูป: หากเคยอยู่แท็บวิดีโอ ให้สลับมาแท็บรูป
+        if (currentFilter === 'FIXING_VIDEO' || currentFilter === 'OUTDATED') {
+          currentFilter = 'FIXING_IMAGE';
+          localStorage.setItem('flow_status_filter', currentFilter);
+        }
       } else {
         boxVid.classList.add('ring-2', 'ring-indigo-400', 'bg-indigo-950/30');
         boxVid.classList.remove('opacity-60');
         boxImg.classList.remove('ring-2', 'ring-emerald-400', 'bg-emerald-950/30');
         boxImg.classList.add('opacity-60');
+
+        // วิดีโอที่กำลังแก้ & วิดีโอต้องทำใหม่ อยู่โหมดวิดีโอ: หากเคยอยู่แท็บรูป ให้สลับไปแท็บวิดีโอ
+        if (currentFilter === 'FIXING_IMAGE') {
+          currentFilter = 'FIXING_VIDEO';
+          localStorage.setItem('flow_status_filter', currentFilter);
+        }
       }
+      updateFilterButtonsUI();
       updateFilterCounts();
       renderTiles();
     }
 
-    function setTileFilter(f) {
-      if (currentFilter === f && f !== 'ALL') {
+    function setTileFilter(f, shouldToggle = true) {
+      if (shouldToggle && currentFilter === f && f !== 'ALL') {
         currentFilter = 'ALL';
       } else {
         currentFilter = f;
       }
+      localStorage.setItem('flow_status_filter', currentFilter);
       updateFilterButtonsUI();
       renderTiles();
     }
 
     function updateFilterButtonsUI() {
-      const keys = ['ALL', 'DONE', 'ACTIVE', 'FAILED', 'FIXING', 'PENDING'];
+      const isImgMode = (currentMode === 'STORYBOARD');
+      const btnFixingImg = document.getElementById('filterBtn_FIXING_IMAGE');
+      const btnFixingVid = document.getElementById('filterBtn_FIXING_VIDEO');
+      const btnOutdated = document.getElementById('filterBtn_OUTDATED');
+
+      // แท็บรูปที่กำลังแก้ อยู่แค่โหมดรูป
+      if (btnFixingImg) {
+        btnFixingImg.style.display = isImgMode ? 'inline-flex' : 'none';
+      }
+      // แท็บวิดีโอที่กำลังแก้ และวิดีโอต้องทำใหม่ อยู่แค่โหมดวิดีโอ
+      if (btnFixingVid) {
+        btnFixingVid.style.display = isImgMode ? 'none' : 'inline-flex';
+      }
+      if (btnOutdated) {
+        btnOutdated.style.display = isImgMode ? 'none' : 'inline-flex';
+      }
+
+      const keys = ['ALL', 'DONE', 'ACTIVE', 'FAILED', 'FIXING_IMAGE', 'FIXING_VIDEO', 'OUTDATED', 'PENDING'];
       keys.forEach(k => {
         const btn = document.getElementById('filterBtn_' + k);
         if (!btn) return;
@@ -1109,7 +1314,9 @@ def index_dashboard():
       const countDone = cachedScenes.filter(s => getSt(s) === 'DONE').length;
       const countActive = cachedScenes.filter(s => getSt(s) === 'GENERATING').length;
       const countFailed = cachedScenes.filter(s => getSt(s) === 'FAILED').length;
-      const countFixing = cachedScenes.filter(s => getSt(s) === 'FIXING').length;
+      const countFixingImage = cachedScenes.filter(s => s.is_fixing_image || s.image_status === 'FIXING').length;
+      const countFixingVideo = cachedScenes.filter(s => s.is_fixing_video || s.video_status === 'FIXING').length;
+      const countOutdated = cachedScenes.filter(s => s.is_video_outdated).length;
       const countPending = cachedScenes.filter(s => {
         const st = getSt(s);
         return !st || st === 'PENDING' || st === 'TODO' || (st !== 'DONE' && st !== 'GENERATING' && st !== 'FAILED' && st !== 'FIXING');
@@ -1119,14 +1326,18 @@ def index_dashboard():
       const elDone = document.getElementById('filterCountDone');
       const elActive = document.getElementById('filterCountActive');
       const elFailed = document.getElementById('filterCountFailed');
-      const elFixing = document.getElementById('filterCountFixing');
+      const elFixingImg = document.getElementById('filterCountFixingImage');
+      const elFixingVid = document.getElementById('filterCountFixingVideo');
+      const elOutdated = document.getElementById('filterCountOutdated');
       const elPending = document.getElementById('filterCountPending');
 
       if (elAll) elAll.innerText = countAll;
       if (elDone) elDone.innerText = countDone;
       if (elActive) elActive.innerText = countActive;
       if (elFailed) elFailed.innerText = countFailed;
-      if (elFixing) elFixing.innerText = countFixing;
+      if (elFixingImg) elFixingImg.innerText = countFixingImage;
+      if (elFixingVid) elFixingVid.innerText = countFixingVideo;
+      if (elOutdated) elOutdated.innerText = countOutdated;
       if (elPending) elPending.innerText = countPending;
       updateFilterButtonsUI();
     }
@@ -1374,8 +1585,14 @@ def index_dashboard():
       cachedScenes = data.scenes || [];
       const summary = data.summary || {};
 
+      if (data.fixing_images && Array.isArray(data.fixing_images)) {
+        saveLocalFixingScenes(data.fixing_images, 'image');
+      }
+      if (data.fixing_videos && Array.isArray(data.fixing_videos)) {
+        saveLocalFixingScenes(data.fixing_videos, 'video');
+      }
       if (data.fixing_scenes && Array.isArray(data.fixing_scenes)) {
-        saveLocalFixingScenes(data.fixing_scenes);
+        saveLocalFixingScenes(data.fixing_scenes, 'all');
       }
 
       // Populate Story Selectors with persistence sync
@@ -1447,22 +1664,22 @@ def index_dashboard():
     let selectedScenes = [];
     let currentModalSceneNum = null;
 
-    function getLocalFixingKey() {
-      return `flow_status_fixing_${activeStory}_${activeEp}`;
+    function getLocalFixingKey(type = 'image') {
+      return `flow_status_fixing_${type}_${activeStory}_${activeEp}`;
     }
 
-    function getLocalFixingScenes() {
+    function getLocalFixingScenes(type = 'image') {
       try {
-        const val = localStorage.getItem(getLocalFixingKey());
+        const val = localStorage.getItem(getLocalFixingKey(type));
         return val ? JSON.parse(val) : [];
       } catch (e) {
         return [];
       }
     }
 
-    function saveLocalFixingScenes(arr) {
+    function saveLocalFixingScenes(arr, type = 'image') {
       try {
-        localStorage.setItem(getLocalFixingKey(), JSON.stringify(arr));
+        localStorage.setItem(getLocalFixingKey(type), JSON.stringify(arr));
       } catch (e) {}
     }
 
@@ -1492,7 +1709,9 @@ def index_dashboard():
         if (currentFilter === 'DONE') return st === 'DONE';
         if (currentFilter === 'ACTIVE') return st === 'GENERATING';
         if (currentFilter === 'FAILED') return st === 'FAILED';
-        if (currentFilter === 'FIXING') return st === 'FIXING';
+        if (currentFilter === 'FIXING_IMAGE') return s.is_fixing_image || s.image_status === 'FIXING';
+        if (currentFilter === 'FIXING_VIDEO') return s.is_fixing_video || s.video_status === 'FIXING';
+        if (currentFilter === 'OUTDATED') return s.is_video_outdated;
         if (currentFilter === 'PENDING') return !st || st === 'PENDING' || st === 'TODO' || (st !== 'DONE' && st !== 'GENERATING' && st !== 'FAILED' && st !== 'FIXING');
         return true;
       }).map(s => s.scene_num);
@@ -1522,7 +1741,18 @@ def index_dashboard():
         console.warn('Clipboard write fallback', err);
       }
 
-      // 2. Add to fixing_scenes in backend
+      // Determine target type (image or video)
+      const isImg = (currentMode === 'STORYBOARD');
+      let targetType = 'image';
+      if (currentFilter === 'FIXING_IMAGE') {
+        targetType = 'image';
+      } else if (currentFilter === 'FIXING_VIDEO' || currentFilter === 'OUTDATED') {
+        targetType = 'video';
+      } else {
+        targetType = isImg ? 'image' : 'video';
+      }
+
+      // 2. Add to fixing backend
       try {
         await fetch('/api/fixing/add', {
           method: 'POST',
@@ -1530,28 +1760,54 @@ def index_dashboard():
           body: JSON.stringify({
             story: activeStory,
             ep: activeEp,
-            scenes: scenesToFix
+            scenes: scenesToFix,
+            type: targetType
           })
         });
+
+        // Auto-sync: If user is fixing images, also add to video fix list so they know video needs regenerating!
+        if (targetType === 'image') {
+          await fetch('/api/fixing/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              story: activeStory,
+              ep: activeEp,
+              scenes: scenesToFix,
+              type: 'video'
+            })
+          });
+          let localFixingVid = getLocalFixingScenes('video');
+          scenesToFix.forEach(sc => {
+            if (!localFixingVid.includes(sc)) localFixingVid.push(sc);
+          });
+          saveLocalFixingScenes(localFixingVid, 'video');
+        }
       } catch (err) {
         console.error('Error adding fixing scenes:', err);
       }
 
       // Sync local storage
-      let localFixing = getLocalFixingScenes();
+      let localFixing = getLocalFixingScenes(targetType);
       scenesToFix.forEach(sc => {
         if (!localFixing.includes(sc)) localFixing.push(sc);
       });
-      saveLocalFixingScenes(localFixing);
+      saveLocalFixingScenes(localFixing, targetType);
 
-      // 3. Clear selections & automatically filter to FIXING tag
+      // 3. Clear selections & stay on current tab (do NOT toggle to ALL!)
       selectedScenes = [];
-      setTileFilter('FIXING');
+      if (currentFilter === 'FIXING_IMAGE' || currentFilter === 'FIXING_VIDEO' || currentFilter === 'OUTDATED') {
+        setTileFilter(currentFilter, false); // STAY on current tab!
+      } else {
+        const destTab = (targetType === 'image') ? 'FIXING_IMAGE' : 'FIXING_VIDEO';
+        setTileFilter(destTab, false);
+      }
 
       // 4. Update button feedback
       const btnText = document.getElementById('btnCopyText');
       if (btnText) {
-        btnText.innerText = `✓ คัดลอก & ส่งไปแท็กแก้ไข (${text})`;
+        const label = (targetType === 'image') ? 'รูปกำลังแก้' : 'วิดีโอกำลังแก้';
+        btnText.innerText = `✓ คัดลอก & ส่งไป${label} (${text})`;
         setTimeout(() => {
           if (btnText) btnText.innerText = 'คัดลอกลำดับ';
         }, 2200);
@@ -1561,7 +1817,15 @@ def index_dashboard():
       await fetchStatus();
     }
 
-    async function passScene(scNum) {
+    async function passScene(scNum, type) {
+      const isImg = (currentMode === 'STORYBOARD');
+      let targetType = type;
+      if (!targetType) {
+        if (currentFilter === 'FIXING_IMAGE') targetType = 'image';
+        else if (currentFilter === 'FIXING_VIDEO') targetType = 'video';
+        else targetType = isImg ? 'image' : 'video';
+      }
+
       try {
         await fetch('/api/fixing/remove', {
           method: 'POST',
@@ -1569,15 +1833,16 @@ def index_dashboard():
           body: JSON.stringify({
             story: activeStory,
             ep: activeEp,
-            scene: scNum
+            scene: scNum,
+            type: targetType
           })
         });
       } catch (err) {
         console.error('Error removing fixing scene:', err);
       }
 
-      let localFixing = getLocalFixingScenes().filter(s => s !== scNum);
-      saveLocalFixingScenes(localFixing);
+      let localFixing = getLocalFixingScenes(targetType).filter(s => s !== scNum);
+      saveLocalFixingScenes(localFixing, targetType);
 
       selectedScenes = selectedScenes.filter(s => s !== scNum);
       await fetchStatus();
@@ -1586,6 +1851,12 @@ def index_dashboard():
     async function passSelectedScenes() {
       if (!selectedScenes.length) return;
       const targets = [...selectedScenes];
+      const isImg = (currentMode === 'STORYBOARD');
+      let targetType = 'image';
+      if (currentFilter === 'FIXING_IMAGE') targetType = 'image';
+      else if (currentFilter === 'FIXING_VIDEO') targetType = 'video';
+      else targetType = isImg ? 'image' : 'video';
+
       for (const scNum of targets) {
         try {
           await fetch('/api/fixing/remove', {
@@ -1594,41 +1865,51 @@ def index_dashboard():
             body: JSON.stringify({
               story: activeStory,
               ep: activeEp,
-              scene: scNum
+              scene: scNum,
+              type: targetType
             })
           });
         } catch (err) {}
       }
 
-      let localFixing = getLocalFixingScenes().filter(s => !targets.includes(s));
-      saveLocalFixingScenes(localFixing);
+      let localFixing = getLocalFixingScenes(targetType).filter(s => !targets.includes(s));
+      saveLocalFixingScenes(localFixing, targetType);
 
       selectedScenes = [];
       await fetchStatus();
     }
 
     async function passAllFixingScenes() {
+      const isImg = (currentMode === 'STORYBOARD');
+      let targetType = 'image';
+      if (currentFilter === 'FIXING_IMAGE') targetType = 'image';
+      else if (currentFilter === 'FIXING_VIDEO') targetType = 'video';
+      else targetType = isImg ? 'image' : 'video';
+
       try {
         await fetch('/api/fixing/clear', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             story: activeStory,
-            ep: activeEp
+            ep: activeEp,
+            type: targetType
           })
         });
       } catch (err) {
         console.error('Error clearing fixing scenes:', err);
       }
 
-      saveLocalFixingScenes([]);
+      saveLocalFixingScenes([], targetType);
       selectedScenes = [];
       await fetchStatus();
     }
 
     function passModalScene() {
       if (currentModalSceneNum !== null) {
-        passScene(currentModalSceneNum);
+        const isImg = (currentMode === 'STORYBOARD');
+        const passType = (currentFilter === 'FIXING_IMAGE' || (currentFilter !== 'FIXING_VIDEO' && isImg)) ? 'image' : 'video';
+        passScene(currentModalSceneNum, passType);
         closeModal();
       }
     }
@@ -1654,7 +1935,9 @@ def index_dashboard():
         if (currentFilter === 'DONE') return st === 'DONE';
         if (currentFilter === 'ACTIVE') return st === 'GENERATING';
         if (currentFilter === 'FAILED') return st === 'FAILED';
-        if (currentFilter === 'FIXING') return st === 'FIXING';
+        if (currentFilter === 'FIXING_IMAGE') return s.is_fixing_image || s.image_status === 'FIXING';
+        if (currentFilter === 'FIXING_VIDEO') return s.is_fixing_video || s.video_status === 'FIXING';
+        if (currentFilter === 'OUTDATED') return s.is_video_outdated;
         if (currentFilter === 'PENDING') return !st || st === 'PENDING' || st === 'TODO' || (st !== 'DONE' && st !== 'GENERATING' && st !== 'FAILED' && st !== 'FIXING');
         return true;
       }).map(s => s.scene_num);
@@ -1664,14 +1947,21 @@ def index_dashboard():
         btnSelectAll.innerText = allSelected ? "ยกเลิกเลือก" : "เลือกทั้งหมด";
       }
 
-      // Fixing scenes count
-      const fixingScenes = cachedScenes.filter(s => getSt(s) === 'FIXING').map(s => s.scene_num);
+      // Fixing scenes count based on active filter or view mode
+      let fixingScenes = [];
+      if (currentFilter === 'FIXING_IMAGE') {
+        fixingScenes = cachedScenes.filter(s => s.is_fixing_image || s.image_status === 'FIXING').map(s => s.scene_num);
+      } else if (currentFilter === 'FIXING_VIDEO') {
+        fixingScenes = cachedScenes.filter(s => s.is_fixing_video || s.video_status === 'FIXING').map(s => s.scene_num);
+      } else {
+        fixingScenes = cachedScenes.filter(s => isImg ? (s.is_fixing_image || s.image_status === 'FIXING') : (s.is_fixing_video || s.video_status === 'FIXING')).map(s => s.scene_num);
+      }
       const fixingCount = fixingScenes.length;
 
       // Pass All button
       if (btnPassAll && passAllCount) {
         passAllCount.innerText = fixingCount;
-        if (fixingCount > 0) {
+        if (fixingCount > 0 && (currentFilter === 'FIXING_IMAGE' || currentFilter === 'FIXING_VIDEO')) {
           btnPassAll.style.display = "inline-flex";
         } else {
           btnPassAll.style.display = "none";
@@ -1683,7 +1973,7 @@ def index_dashboard():
       if (btnPassSel && passSelCount) {
         const countToShow = selectedFixingCount > 0 ? selectedFixingCount : selectedScenes.length;
         passSelCount.innerText = countToShow;
-        if (selectedScenes.length > 0 && (selectedFixingCount > 0 || currentFilter === 'FIXING')) {
+        if (selectedScenes.length > 0 && (selectedFixingCount > 0 || currentFilter === 'FIXING_IMAGE' || currentFilter === 'FIXING_VIDEO')) {
           btnPassSel.style.display = "inline-flex";
         } else {
           btnPassSel.style.display = "none";
@@ -1755,7 +2045,9 @@ def index_dashboard():
         if (currentFilter === 'DONE') return st === 'DONE';
         if (currentFilter === 'ACTIVE') return st === 'GENERATING';
         if (currentFilter === 'FAILED') return st === 'FAILED';
-        if (currentFilter === 'FIXING') return st === 'FIXING';
+        if (currentFilter === 'FIXING_IMAGE') return s.is_fixing_image || s.image_status === 'FIXING';
+        if (currentFilter === 'FIXING_VIDEO') return s.is_fixing_video || s.video_status === 'FIXING';
+        if (currentFilter === 'OUTDATED') return s.is_video_outdated;
         if (currentFilter === 'PENDING') return !st || st === 'PENDING' || st === 'TODO' || (st !== 'DONE' && st !== 'GENERATING' && st !== 'FAILED' && st !== 'FIXING');
         return true;
       });
@@ -1768,7 +2060,7 @@ def index_dashboard():
 
       // Smart Cache Check: avoid re-rendering DOM every 2s if status hasn't changed so hover video doesn't reset
       const currentStateKey = `${activeStory}_${activeEp}_${currentMode}_${currentFilter}_${currentTileSize}_` +
-        filtered.map(s => `${s.scene_num}:${s.image_status}:${s.video_status}:${s.is_fixing}:${s.has_image}:${s.has_video}:${s.image_size_kb}:${s.video_size_mb}`).join('|');
+        filtered.map(s => `${s.scene_num}:${s.image_status}:${s.video_status}:${s.is_fixing_image}:${s.is_fixing_video}:${s.is_video_outdated}:${s.has_image}:${s.has_video}:${s.image_size_kb}:${s.video_size_mb}`).join('|');
 
       if (currentStateKey === lastRenderStateKey) {
         return;
@@ -1789,6 +2081,10 @@ def index_dashboard():
         const st = isImg ? s.image_status : s.video_status;
         const fallbackThumb = s.image_url;
 
+        const isSceneFixingImage = s.is_fixing_image || s.image_status === 'FIXING';
+        const isSceneFixingVideo = s.is_fixing_video || s.video_status === 'FIXING';
+        const isFixingView = (currentFilter === 'FIXING_IMAGE' || currentFilter === 'FIXING_VIDEO');
+
         // Top Status Badge Style & Text (Placed at top header of tile)
         let badgeHtml = '';
         if (isCompact) {
@@ -1798,8 +2094,10 @@ def index_dashboard():
             badgeHtml = `<div class="px-1.5 py-0.2 rounded-full badge-center-generating font-black text-[9px] tracking-tight shadow flex items-center gap-0.5"><svg class="animate-spin w-2 h-2 text-white" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg><span>กำลังทำ</span></div>`;
           } else if (st === 'FAILED') {
             badgeHtml = `<div class="px-1.5 py-0.2 rounded-full badge-center-failed font-black text-[9px] tracking-tight shadow flex items-center gap-0.5"><span>✕</span> ล้มเหลว</div>`;
-          } else if (st === 'FIXING') {
-            badgeHtml = `<div class="px-1.5 py-0.2 rounded-full badge-center-fixing font-black text-[9px] tracking-tight shadow flex items-center gap-0.5"><span>⚙️</span> กำลังแก้</div>`;
+          } else if (currentFilter === 'FIXING_IMAGE' || (isImg && isSceneFixingImage)) {
+            badgeHtml = `<div class="px-1.5 py-0.2 rounded-full badge-center-fixing font-black text-[9px] tracking-tight shadow flex items-center gap-0.5"><span>🖼️</span> รูปกำลังแก้</div>`;
+          } else if (currentFilter === 'FIXING_VIDEO' || (!isImg && isSceneFixingVideo)) {
+            badgeHtml = `<div class="px-1.5 py-0.2 rounded-full font-black text-[9px] tracking-tight shadow flex items-center gap-0.5" style="background:rgba(124,58,237,0.95);border:1px solid #ddd6fe;color:white;"><span>🎬</span> วิดีโอกำลังแก้</div>`;
           } else {
             badgeHtml = `<div class="px-1.5 py-0.2 rounded-full badge-center-pending font-bold text-[8px] tracking-tight"><span>⏳ ยังไม่ทำ</span></div>`;
           }
@@ -1810,12 +2108,25 @@ def index_dashboard():
             badgeHtml = `<div class="px-2.5 py-0.5 rounded-full badge-center-generating font-black text-xs tracking-tight shadow-md flex items-center gap-1"><svg class="animate-spin w-3 h-3 text-white" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg><span>กำลังทำ</span></div>`;
           } else if (st === 'FAILED') {
             badgeHtml = `<div class="px-2.5 py-0.5 rounded-full badge-center-failed font-black text-xs tracking-tight shadow-md flex items-center gap-1"><span>✕</span> ล้มเหลว</div>`;
-          } else if (st === 'FIXING') {
-            badgeHtml = `<div class="px-2.5 py-0.5 rounded-full badge-center-fixing font-black text-xs tracking-tight shadow-md flex items-center gap-1"><span>⚙️</span> กำลังแก้ไข</div>`;
+          } else if (currentFilter === 'FIXING_IMAGE' || (isImg && isSceneFixingImage)) {
+            badgeHtml = `<div class="px-2.5 py-0.5 rounded-full badge-center-fixing font-black text-xs tracking-tight shadow-md flex items-center gap-1"><span>🖼️</span> รูปกำลังแก้</div>`;
+          } else if (currentFilter === 'FIXING_VIDEO' || (!isImg && isSceneFixingVideo)) {
+            badgeHtml = `<div class="px-2.5 py-0.5 rounded-full font-black text-xs tracking-tight shadow-md flex items-center gap-1" style="background:rgba(124,58,237,0.95);border:1.5px solid #ddd6fe;color:white;"><span>🎬</span> วิดีโอกำลังแก้</div>`;
           } else {
             badgeHtml = `<div class="px-2 py-0.5 rounded-full badge-center-pending font-bold text-[10px] tracking-tight"><span>⏳ ยังไม่ทำ</span></div>`;
           }
         }
+
+        const showPassBtn = (currentFilter === 'FIXING_IMAGE' && isSceneFixingImage) ||
+                            (currentFilter === 'FIXING_VIDEO' && isSceneFixingVideo) ||
+                            (!isFixingView && isImg && isSceneFixingImage) ||
+                            (!isFixingView && !isImg && isSceneFixingVideo);
+        const passType = (currentFilter === 'FIXING_IMAGE' || (currentFilter !== 'FIXING_VIDEO' && isImg)) ? 'image' : 'video';
+
+        const outdatedBadgeHtml = s.is_video_outdated ? `
+          <div class="px-1.5 py-0.2 rounded-full font-black ${isCompact ? 'text-[8px]' : 'text-[9px]'} tracking-tight shadow flex items-center gap-0.5 bg-orange-600 text-white border border-orange-300" title="ภาพสตอรี่บอร์ดใหม่กว่าวิดีโอ ต้องสร้างวิดีโอใหม่">
+            <span>⚠️</span> วิดีโอต้องทำใหม่
+          </div>` : '';
 
         // Top tag & size
         const sizeText = isImg ? (s.image_size_kb ? `${s.image_size_kb} KB` : '') : (s.video_size_mb ? `${s.video_size_mb} MB` : '');
@@ -1872,8 +2183,9 @@ def index_dashboard():
                   #${s.scene_str}
                 </span>
                 ${badgeHtml}
-                ${(st === 'FIXING' || s.is_fixing) ? `
-                  <button onclick="event.stopPropagation(); passScene(${s.scene_num})" 
+                ${outdatedBadgeHtml}
+                ${showPassBtn ? `
+                  <button onclick="event.stopPropagation(); passScene(${s.scene_num}, '${passType}')" 
                           class="pointer-events-auto px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black ${isCompact ? 'text-[9px]' : 'text-[11px]'} shadow-lg border border-emerald-400 flex items-center gap-0.5 transition-all transform hover:scale-105 active:scale-95 cursor-pointer" 
                           title="กดผ่านฉากนี้ (ปลดจากสถานะกำลังแก้ไข)">
                     <span>✓</span> ผ่าน
@@ -1942,6 +2254,9 @@ def index_dashboard():
       document.getElementById('modalSceneTag').innerText = `Scene #${s.scene_str}`;
       
       const st = isImg ? s.image_status : s.video_status;
+      const isSceneFixingImage = s.is_fixing_image || s.image_status === 'FIXING';
+      const isSceneFixingVideo = s.is_fixing_video || s.video_status === 'FIXING';
+
       const statusBadge = document.getElementById('modalStatusBadge');
       let stBadgeText = st;
       let stBadgeClass = 'bg-slate-700/40 text-slate-300 border border-slate-600/40';
@@ -1954,19 +2269,30 @@ def index_dashboard():
       } else if (st === 'FAILED') {
         stBadgeText = '✕ ล้มเหลว';
         stBadgeClass = 'bg-rose-500/20 text-rose-300 border border-rose-500/40';
-      } else if (st === 'FIXING') {
-        stBadgeText = '⚙️ กำลังแก้ไข';
+      } else if (currentFilter === 'FIXING_IMAGE' || (isImg && isSceneFixingImage)) {
+        stBadgeText = '🖼️ รูปกำลังแก้';
         stBadgeClass = 'bg-amber-500/20 text-amber-300 border border-amber-500/40';
+      } else if (currentFilter === 'FIXING_VIDEO' || (!isImg && isSceneFixingVideo)) {
+        stBadgeText = '🎬 วิดีโอกำลังแก้';
+        stBadgeClass = 'bg-purple-500/20 text-purple-300 border border-purple-500/40';
       } else {
         stBadgeText = '⏳ ยังไม่ทำ';
         stBadgeClass = 'bg-slate-800 text-slate-400 border border-slate-700';
+      }
+      if (s.is_video_outdated && !isImg && st === 'DONE') {
+        stBadgeText = '✓ วิดีโอเดิม (⚠️ ต้องทำใหม่)';
+        stBadgeClass = 'bg-orange-500/30 text-orange-200 border border-orange-400';
       }
       statusBadge.innerText = stBadgeText;
       statusBadge.className = `text-xs px-3 py-1 rounded-full font-bold ${stBadgeClass}`;
 
       const passBtn = document.getElementById('modalPassBtn');
       if (passBtn) {
-        if (st === 'FIXING' || s.is_fixing) {
+        const showPass = (currentFilter === 'FIXING_IMAGE' && isSceneFixingImage) ||
+                         (currentFilter === 'FIXING_VIDEO' && isSceneFixingVideo) ||
+                         (isImg && isSceneFixingImage) ||
+                         (!isImg && isSceneFixingVideo);
+        if (showPass) {
           passBtn.style.display = 'inline-flex';
         } else {
           passBtn.style.display = 'none';

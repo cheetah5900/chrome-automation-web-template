@@ -980,84 +980,80 @@ def set_seedance_model(driver, model_key: str = "fast") -> str:
     key = (model_key or "fast").lower().strip()
     log(f"[Seedance] กำลังตั้งค่าโมเดลเป็น '{model_key}'...")
 
-    # Open model dropdown
+    # 1. Check current label
+    current_label = driver.execute_script("""
+        const l = document.querySelector('.toolbar-settings-content-XnYpIP .model-label-hyJIeF') ||
+                  Array.from(document.querySelectorAll('.model-label-hyJIeF')).find(e => e.getBoundingClientRect().width > 0);
+        return l ? l.innerText.trim() : '';
+    """)
+    if key in ("fast", "seedance 2.0 fast") and "2.0 Fast" in current_label:
+        log(f"[Seedance] ✅ โมเดลตั้งเป็น '{current_label}' อยู่แล้ว")
+        return current_label
+
+    # 2. Click view selector of the specific Seedance model select element
     opened = driver.execute_script("""
-    const select = Array.from(document.querySelectorAll('.lv-select')).find(el => {
-        const t = (el.innerText || '');
-        return t.includes('Seedance') || t.includes('Dreamina') || t.includes('Fast') || t.includes('Mini') || t.includes('2.0') || t.includes('2.5');
-    });
-    if (select) {
-        select.click();
+        const modelSelect = Array.from(document.querySelectorAll('.toolbar-settings-content-XnYpIP .select-dij5qW')).find(el => {
+            const t = el.innerText || '';
+            return t.includes('Seedance') || t.includes('Mini') || t.includes('Fast') || t.includes('2.0') || t.includes('2.5');
+        });
+        if (!modelSelect) return false;
+        const viewSelector = modelSelect.querySelector('.lv-select-view-selector') || modelSelect.querySelector('.model-label-hyJIeF') || modelSelect;
+        viewSelector.click();
         return true;
-    }
-    return false;
     """)
     if not opened:
         raise RuntimeError("ไม่พบเมนูเลือกโมเดล (Model Selector) บนหน้าเว็บ Dreamina")
-    time.sleep(0.4)
+    time.sleep(0.5)
 
-    # Click target model
-    selected = driver.execute_script("""
-    const key = arguments[0];
-    const opts = Array.from(document.querySelectorAll('.lv-select-option, [role="option"]'));
-    const matched = opts.find(o => {
-        const t = (o.querySelector('.option-label-jKuNta')?.innerText || o.innerText || '').toLowerCase().trim();
-        if (key === 'mini') {
-            return t === 'dreamina seedance 2.0 mini' || (t.includes('seedance') && t.includes('mini'));
+    # 3. Find and click target option
+    res = driver.execute_script(r"""
+        const key = arguments[0];
+        const opts = Array.from(document.querySelectorAll('.lv-select-option, [role="option"]'));
+        const target = opts.find(o => {
+            const t = (o.innerText || '').toLowerCase();
+            if (key === 'fast') return t.includes('seedance 2.0 fast') || (t.includes('2.0') && t.includes('fast'));
+            if (key === 'mini') return t.includes('seedance 2.0 mini') || (t.includes('2.0') && t.includes('mini'));
+            if (key === '2.0' || key === 'v2') return t.includes('seedance 2.0') && !t.includes('fast') && !t.includes('mini');
+            if (key === '2.5') return t.includes('seedance 2.5');
+            return t.includes(key);
+        });
+        if (target) {
+            target.click();
+            return (target.innerText || '').split('\n')[0];
         }
-        if (key === 'fast') {
-            return t === 'dreamina seedance 2.0 fast' || (t.includes('seedance') && t.includes('fast') && !t.includes('1.0'));
-        }
-        if (key === '2.0' || key === 'v2') {
-            return t === 'dreamina seedance 2.0' || (t.includes('seedance 2.0') && !t.includes('mini') && !t.includes('fast'));
-        }
-        if (key === '2.5') {
-            return t === 'dreamina seedance 2.5' || (t.includes('seedance 2.5'));
-        }
-        return t.includes(key);
-    });
-    if (matched) {
-        matched.click();
-        return (matched.querySelector('.option-label-jKuNta')?.innerText || matched.innerText || '').replace(/\\n+/g, ' | ');
-    }
-    return null;
+        return null;
     """, key)
 
-    if not selected:
+    if not res:
         driver.execute_script("document.body.click();")
         raise RuntimeError(f"ไม่พบตัวเลือกโมเดล '{model_key}' ในรายการ")
 
-    log(f"[Seedance] ✅ เลือกโมเดลสำเร็จ: {selected}")
+    log(f"[Seedance] ✅ เลือกโมเดลสำเร็จ: {res}")
     time.sleep(0.4)
-    return selected
+    return res
 
 def set_seedance_aspect_ratio(driver, ratio_target: str = "9:16") -> bool:
     """Selects aspect ratio: '9:16', '16:9', '1:1', '4:3', '3:4', '21:9'."""
     target = (ratio_target or "9:16").strip()
     log(f"[Seedance] กำลังตั้งค่าอัตราส่วนภาพเป็น '{target}'...")
 
-    # Open ratio popover if not open
-    opened = driver.execute_script("""
-    const btn = Array.from(document.querySelectorAll('.toolbar-button-EJ0kAg, button')).find(b => {
-        const t = (b.innerText || '');
-        return t.includes('16:9') || t.includes('9:16') || t.includes('1:1') || t.includes('3:4') || t.includes('4:3') || t.includes('21:9');
-    });
-    if (btn) {
-        if (!btn.classList.contains('lv-popover-open')) {
-            btn.click();
-        }
-        return true;
-    }
-    return false;
-    """)
-    if not opened:
+    from selenium.webdriver.common.by import By
+    ratio_btns = [b for b in driver.find_elements(By.CSS_SELECTOR, ".toolbar-settings-content-XnYpIP button") if ("16:9" in b.text or "9:16" in b.text or "1:1" in b.text or "4:3" in b.text) and b.size["width"] > 0]
+    if not ratio_btns:
         raise RuntimeError("ไม่พบปุ่มเลือกอัตราส่วน (Aspect Ratio Button)")
+    btn = ratio_btns[0]
+    if target in btn.text:
+        log(f"[Seedance] ✅ อัตราส่วนภาพตั้งเป็น '{target}' อยู่แล้ว")
+        return True
+
+    # Open popover
+    driver.execute_script("arguments[0].click();", btn)
     time.sleep(0.4)
 
     # Click ratio in popover
     selected = driver.execute_script("""
     const target = arguments[0].trim();
-    const labels = Array.from(document.querySelectorAll('.lv-popover-content label, label.lv-radio, input[type="radio"], [role="radiogroup"] label'));
+    const labels = Array.from(document.querySelectorAll('.lv-popover-content label, label.lv-radio, input[type="radio"], [role="radiogroup"] label, [role="dialog"] *'));
     for (const el of labels) {
         const t = (el.innerText || '').trim();
         if (t === target || el.value === target) {
@@ -1069,11 +1065,12 @@ def set_seedance_aspect_ratio(driver, ratio_target: str = "9:16") -> bool:
     """, target)
 
     time.sleep(0.2)
-    driver.execute_script("document.body.click();")
+    # Click same button again to fold the popover down cleanly
+    driver.execute_script("arguments[0].click();", btn)
     if not selected:
         raise RuntimeError(f"ไม่พบตัวเลือกอัตราส่วน '{target}' ใน Popover")
 
-    log(f"[Seedance] ✅ เลือกอัตราส่วนสำเร็จ: {target}")
+    log(f"[Seedance] ✅ เลือกอัตราส่วนสำเร็จ: {target} (พับเมนูปิดเรียบร้อย)")
     time.sleep(0.4)
     return True
 
@@ -1082,53 +1079,182 @@ def set_seedance_duration(driver, duration_seconds: int = 15) -> bool:
     target_sec = str(duration_seconds or 15).strip()
     log(f"[Seedance] กำลังตั้งค่าระยะเวลาวิดีโอเป็น {target_sec}s...")
 
-    # Open duration popover if not open
-    opened = driver.execute_script("""
-    const btn = Array.from(document.querySelectorAll('.toolbar-button-EJ0kAg, button')).find(b => {
-        const t = (b.innerText || '').trim();
-        return t === '5s' || t === '10s' || t === '15s' || t.endsWith('s');
-    });
-    if (btn) {
-        if (!btn.classList.contains('lv-popover-open')) {
-            btn.click();
-        }
-        return true;
-    }
-    return false;
-    """)
-    if not opened:
+    from selenium.webdriver.common.by import By
+    dur_btns = [b for b in driver.find_elements(By.CSS_SELECTOR, ".toolbar-settings-content-XnYpIP button, button") if "s" in b.text and any(c.isdigit() for c in b.text) and b.size["width"] > 0]
+    if not dur_btns:
         raise RuntimeError("ไม่พบปุ่มเลือกระยะเวลา (Duration Button)")
+    btn = dur_btns[0]
+    if f"{target_sec}s" in btn.text or (btn.text.strip() == target_sec):
+        log(f"[Seedance] ✅ ระยะเวลาตั้งเป็น '{btn.text}' อยู่แล้ว")
+        return True
+
+    # Open popover
+    driver.execute_script("arguments[0].click();", btn)
     time.sleep(0.4)
 
-    # Click duration tick or type number
-    selected = driver.execute_script("""
-    const targetSec = arguments[0];
-    const tickBtns = Array.from(document.querySelectorAll('.tick-button-T1cxZR, .lv-popover-content button'));
-    for (const b of tickBtns) {
-        if ((b.innerText || '').trim() === targetSec) {
-            b.click();
-            return true;
-        }
-    }
-    const numInput = document.querySelector('.duration-input-sipuPP input, .duration-panel-kl0UWV input, .lv-input-number input');
-    if (numInput) {
-        numInput.focus();
-        numInput.value = targetSec;
-        numInput.dispatchEvent(new Event('input', { bubbles: true }));
-        numInput.dispatchEvent(new Event('change', { bubbles: true }));
+    # Click duration tick button inside popover (matches tick-button-lu_pEe or any tick-button)
+    clicked = driver.execute_script("""
+    const target = arguments[0];
+    const ticks = Array.from(document.querySelectorAll('button[class*="tick-button"], [class*="tick-label"], .lv-popover-content button'));
+    const matched = ticks.find(el => (el.innerText || '').trim() === target || (el.innerText || '').trim() === target + 's');
+    if (matched) {
+        matched.click();
         return true;
     }
     return false;
     """, target_sec)
 
     time.sleep(0.2)
-    driver.execute_script("document.body.click();")
-    if not selected:
-        raise RuntimeError(f"ไม่สามารถเลือกตัวเลือกระยะเวลา {target_sec}s ได้")
+    # Click same button again to fold the popover down cleanly
+    driver.execute_script("arguments[0].click();", btn)
+def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]) -> tuple[str, list[str]]:
+    """
+    Parses standard reference headers from prompt_text:
+      - @img1 = Orange Cat: ...
+      - @img1 is Orange Cat, ...
+    Searches for matching image files (.png/.jpg/.webp) in search_dirs.
+    Replaces @imgX with @<BaseName> in the prompt body.
+    Returns: (cleaned_prompt_with_names, resolved_image_paths)
+    """
+    import re
 
-    log(f"[Seedance] ✅ ตั้งค่าระยะเวลาสำเร็จ: {target_sec}s")
-    time.sleep(0.4)
+    pattern = r"^[\s\-\*]*@img(\d+)\s*(?:=|\bis\b|:)\s*([^,:\n]+)"
+    mapping = {}
+    for line in prompt_text.splitlines():
+        m = re.search(pattern, line)
+        if m:
+            idx = m.group(1)
+            raw_name = m.group(2).strip()
+            clean_name = re.sub(r"^(the|a|an)\s+", "", raw_name, flags=re.IGNORECASE).strip()
+            mapping[f"@img{idx}"] = (clean_name, raw_name)
+
+    all_files = []
+    for d in search_dirs:
+        if d and os.path.isdir(d):
+            for f in os.listdir(d):
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    all_files.append((f, os.path.join(d, f)))
+
+    resolved_paths = []
+    resolved_tags = {}
+    for tag, (clean_name, raw_name) in mapping.items():
+        # 1. Exact base name match (case insensitive)
+        match = next((path for fname, path in all_files if os.path.splitext(fname)[0].lower() == clean_name.lower()), None)
+        if not match:
+            # 2. Try raw_name match
+            match = next((path for fname, path in all_files if os.path.splitext(fname)[0].lower() == raw_name.lower()), None)
+        if not match:
+            # 3. Fuzzy match: words
+            words = [w.lower() for w in clean_name.split() if len(w) > 3]
+            match = next((path for fname, path in all_files if any(w in fname.lower() for w in words)), None)
+
+        if match:
+            base_name = os.path.splitext(os.path.basename(match))[0]
+            if match not in resolved_paths:
+                resolved_paths.append(match)
+            resolved_tags[tag] = base_name
+        else:
+            resolved_tags[tag] = clean_name
+
+    # Replace @imgX with @<BaseName> in prompt text
+    processed_prompt = prompt_text
+    for tag, base_name in resolved_tags.items():
+        processed_prompt = re.sub(re.escape(tag) + r"\b", f"@{base_name}", processed_prompt)
+
+    # Filter out markdown title `# Direct 15s Animation Prompt ...` if present
+    lines = processed_prompt.splitlines()
+    filtered_lines = []
+    for l in lines:
+        if l.startswith("# ") and "prompt" in l.lower():
+            continue
+        filtered_lines.append(l)
+    final_prompt = "\n".join(filtered_lines).strip()
+
+    return final_prompt, resolved_paths
+
+def set_seedance_prompt_with_mentions(driver, prompt_text: str, image_paths: list[str] = None) -> bool:
+    """
+    Inserts native mention chips via DOM click on li.lv-select-option (zero Enter keys),
+    then safely appends the prompt text.
+    """
+    clear_seedance_prompt(driver)
+    time.sleep(0.3)
+
+    # 1. Native mention tags via DOM click
+    if image_paths:
+        driver.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            const targetNames = arguments[0];
+            const editor = document.querySelector("div.tiptap.ProseMirror");
+            if (!editor) { done(false); return; }
+
+            const sel = window.getSelection();
+
+            (async () => {
+                for (const name of targetNames) {
+                    editor.focus();
+                    sel.selectAllChildren(editor);
+                    sel.collapseToEnd();
+
+                    const btns = Array.from(document.querySelectorAll("button[class*=toolbar-button]"));
+                    const atBtn = btns.find(b => b.innerText.trim() === "");
+                    if (!atBtn) continue;
+                    atBtn.click();
+
+                    let popup = null;
+                    for (let i = 0; i < 20; i++) {
+                        popup = document.querySelector(".lv-select-popup-inner");
+                        if (popup && popup.querySelectorAll(".lv-select-option").length > 0) break;
+                        await new Promise(r => setTimeout(r, 50));
+                    }
+                    if (!popup) continue;
+
+                    const options = Array.from(popup.querySelectorAll(".lv-select-option"));
+                    const target = options.find(o => o.innerText.toLowerCase().includes(name.toLowerCase()));
+                    if (target) {
+                        target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
+                        target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, view: window }));
+                        target.click();
+                        await new Promise(r => setTimeout(r, 250));
+
+                        sel.selectAllChildren(editor);
+                        sel.collapseToEnd();
+                        document.execCommand("insertText", false, " ");
+                        await new Promise(r => setTimeout(r, 50));
+                    }
+                }
+                done(true);
+            })();
+        """, [os.path.splitext(os.path.basename(p))[0] for p in image_paths])
+        time.sleep(0.3)
+
+    # 2. Append prompt text safely via insertText (zero Enter keys)
+    clean_prompt = (prompt_text or "").strip()
+    if clean_prompt:
+        driver.execute_script("""
+            const textToInsert = arguments[0];
+            const editor = document.querySelector("div.tiptap.ProseMirror");
+            if (!editor) return false;
+            editor.focus();
+
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+
+            document.execCommand("insertText", false, "\\n" + textToInsert);
+            editor.dispatchEvent(new Event("input", { bubbles: true }));
+            return true;
+        """, clean_prompt)
+        time.sleep(0.3)
+
+    log(f"[Seedance] ✅ สร้าง Native Mention Tags ผ่าน li.lv-select-option และวาง Prompt สำเร็จ ({len(clean_prompt)} ตัวอักษร)")
     return True
+
+
+
 
 def set_seedance_prompt(driver, prompt_text: str) -> bool:
     """Inserts prompt text into ProseMirror editor cleanly without duplicates."""
