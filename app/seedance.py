@@ -1404,8 +1404,11 @@ def click_seedance_generate(driver, timeout: float = 15.0) -> bool:
             return !isCollapsed && rect.width > 0 && rect.height > 0;
         });
 
-        if (!activeBtn) {
-            return { status: 'not_found' };
+        // ป้องกันการกด Generate เปล่าประโยชน์: ต้องมีข้อความ Prompt ในช่องอย่างน้อย 20 ตัวอักษร
+        const editor = document.querySelector('div.tiptap.ProseMirror');
+        const promptText = editor ? editor.innerText.trim() : '';
+        if (promptText.length < 20) {
+            return { status: 'empty_prompt', text_len: promptText.length };
         }
 
         const isSpinning = activeBtn.classList.contains('lv-btn-loading') ||
@@ -1430,6 +1433,11 @@ def click_seedance_generate(driver, timeout: float = 15.0) -> bool:
         if status == "clicked":
             log("[Seedance] ✅ กดปุ่ม Generate บน Dreamina สำเร็จ")
             return True
+        elif status == "empty_prompt":
+            text_len = res.get("text_len", 0)
+            err = f"❌ ปฏิเสธการกดปุ่ม Generate: กล่องข้อความ Prompt ว่างเปล่าหรือสั้นเกินไป ({text_len} ตัวอักษร) ระงับเพื่อป้องกันการเสียเครดิตโดยเปล่าประโยชน์"
+            log(f"[Seedance] {err}")
+            raise RuntimeError(err)
         elif status == "spinning":
             now = time.time()
             if now - last_spin_log >= 2.0:
