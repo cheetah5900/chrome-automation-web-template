@@ -26,23 +26,6 @@ LOCKED_MODEL = "fast"          # Dreamina Seedance 2.0 Fast
 LOCKED_ASPECT_RATIO = "9:16"   # Vertical 9:16 720P
 LOCKED_DURATION = 15           # 15 seconds
 
-def format_prompt_with_image_tags(prompt_text: str, image_paths: list[str]) -> str:
-    """
-    Prepends @<image_name> at the very beginning of the prompt.
-    E.g., @mom.png followed by the prompt text.
-    """
-    if not image_paths:
-        return prompt_text.strip()
-    
-    tags = []
-    for p in image_paths:
-        fname = os.path.basename(p)
-        tags.append(f"@{fname}")
-    
-    tags_prefix = " ".join(tags)
-    clean_prompt = prompt_text.strip()
-    return f"{tags_prefix} {clean_prompt}"
-
 def post_json(endpoint: str, data: Dict[str, Any], timeout: float = 60.0) -> Dict[str, Any]:
     url = f"{SERVER_URL.rstrip('/')}{endpoint}"
     payload = json.dumps(data).encode("utf-8")
