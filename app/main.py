@@ -8311,25 +8311,7 @@ def api_seedance_debug_step(req: SeedanceDebugStepRequest) -> dict[str, Any]:
         elif step == "all":
             log_steps = []
 
-            # Pre-flight check: Verify composer is empty, clear leftover images/prompt if present
-            from app.seedance import ensure_clean_composer
-            clean_status = ensure_clean_composer(driver)
-            if clean_status.get("cleared_images"):
-                log_steps.append("Cleared previous images")
-            if clean_status.get("cleared_prompt"):
-                log_steps.append("Cleared previous prompt")
-
-            if req.model:
-                m = set_seedance_model(driver, req.model)
-                log_steps.append(f"Model: {m}")
-            if req.aspect_ratio:
-                set_seedance_aspect_ratio(driver, req.aspect_ratio)
-                log_steps.append(f"Ratio: {req.aspect_ratio}")
-            if req.duration:
-                set_seedance_duration(driver, req.duration)
-                log_steps.append(f"Duration: {req.duration}s")
-            
-            # 6969 Core Server Asset & Prompt Resolution Logic
+            # 1. 6969 Core Server Asset & Prompt Resolution & Completeness Pre-Check
             prompt_raw = req.prompt_text or ""
             if req.prompt_file and os.path.isfile(req.prompt_file):
                 with open(req.prompt_file, "r", encoding="utf-8") as pf:
@@ -8349,7 +8331,29 @@ def api_seedance_debug_step(req: SeedanceDebugStepRequest) -> dict[str, Any]:
                 search_dirs.append(default_char_dir)
 
             from app.seedance import resolve_and_prepare_seedance_prompt
-            final_prompt, auto_images = resolve_and_prepare_seedance_prompt(prompt_raw, search_dirs)
+            try:
+                final_prompt, auto_images = resolve_and_prepare_seedance_prompt(prompt_raw, search_dirs)
+            except FileNotFoundError as fnf:
+                return {"ok": False, "detail": str(fnf), "error": str(fnf)}
+
+            # 2. Pre-flight check: Verify composer is empty, clear leftover images/prompt if present
+            from app.seedance import ensure_clean_composer
+            clean_status = ensure_clean_composer(driver)
+            if clean_status.get("cleared_images"):
+                log_steps.append("Cleared previous images")
+            if clean_status.get("cleared_prompt"):
+                log_steps.append("Cleared previous prompt")
+
+            # 3. Settings configuration
+            if req.model:
+                m = set_seedance_model(driver, req.model)
+                log_steps.append(f"Model: {m}")
+            if req.aspect_ratio:
+                set_seedance_aspect_ratio(driver, req.aspect_ratio)
+                log_steps.append(f"Ratio: {req.aspect_ratio}")
+            if req.duration:
+                set_seedance_duration(driver, req.duration)
+                log_steps.append(f"Duration: {req.duration}s")
 
             # Determine final images to attach
             attached_imgs = []

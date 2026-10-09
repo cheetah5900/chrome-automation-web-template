@@ -1187,6 +1187,7 @@ def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]
 
     resolved_paths = []
     resolved_tags = {}
+    missing_assets = []
     for tag, (clean_name, raw_name) in mapping.items():
         # 1. Exact base name match (case insensitive)
         match = next((path for fname, path in all_files if os.path.splitext(fname)[0].lower() == clean_name.lower()), None)
@@ -1194,9 +1195,10 @@ def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]
             # 2. Try raw_name match
             match = next((path for fname, path in all_files if os.path.splitext(fname)[0].lower() == raw_name.lower()), None)
         if not match:
-            # 3. Fuzzy match: words
-            words = [w.lower() for w in clean_name.split() if len(w) > 3]
-            match = next((path for fname, path in all_files if any(w in fname.lower() for w in words)), None)
+            # 3. Fuzzy match: all significant words must match (prevents false matches like 'Little Crab' for 'Little Frog')
+            words = [w.lower() for w in re.split(r'[\s\-_]+', clean_name) if len(w) > 2]
+            if words:
+                match = next((path for fname, path in all_files if all(w in fname.lower() for w in words)), None)
 
         if match:
             base_name = os.path.splitext(os.path.basename(match))[0]
@@ -1204,7 +1206,13 @@ def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]
                 resolved_paths.append(match)
             resolved_tags[tag] = base_name
         else:
-            resolved_tags[tag] = clean_name
+            missing_assets.append(f"{tag} ({raw_name})")
+
+    # Strict check: all declared image references MUST exist
+    if missing_assets:
+        error_msg = f"❌ ขาดไฟล์รูปภาพอ้างอิง: {', '.join(missing_assets)} กรุณาสร้างรูปภาพให้ครบก่อนเริ่มดำเนินการ"
+        log(f"[Seedance] {error_msg}")
+        raise FileNotFoundError(error_msg)
 
     # Replace @imgX with @<BaseName> in prompt text
     processed_prompt = prompt_text
