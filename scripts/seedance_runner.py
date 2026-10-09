@@ -143,6 +143,7 @@ def main():
     parser.add_argument("--prompt-file", type=str, default="", help="Path to markdown/text file containing prompt")
     parser.add_argument("--episode-dir", type=str, default="", help="Path to episode folder containing location/equipment images")
     parser.add_argument("--character-dir", type=str, default="", help="Path to character sheet folder")
+    parser.add_argument("--generate", action="store_true", help="Explicitly click generate button when user authorizes")
     
     args = parser.parse_args()
 
@@ -209,11 +210,14 @@ def main():
             "character_dir": os.path.abspath(args.character_dir) if args.character_dir and os.path.isdir(args.character_dir) else None,
             "image_paths": img_paths,
             "prompt_text": args.prompt.strip() if args.prompt and not args.prompt_file else None,
-            "click_generate": False  # STRICTLY FALSE
+            "click_generate": bool(args.generate)
         }
         res = post_json("/api/seedance/debug-step", payload)
         print(f"[Seedance Runner] ผลการตั้งค่าและวาง Prompt: {res}")
-        print("[Seedance Runner] 🛑 ยืนยัน: ไม่มีการกดปุ่ม Generate อย่างเด็ดขาดตามคำสั่ง")
+        if args.generate:
+            print("[Seedance Runner] ⚡ ได้รับคำสั่งอนุญาต: กดปุ่ม Generate เรียบร้อยแล้ว")
+        else:
+            print("[Seedance Runner] 🛑 ยืนยัน: ไม่มีการกดปุ่ม Generate อย่างเด็ดขาดตามคำสั่ง")
 
     # 4. Specific debug step
     if args.step:
