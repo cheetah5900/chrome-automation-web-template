@@ -524,7 +524,7 @@ def ensure_main_project_view(api_base: str) -> bool:
         return False
 
 
-def ensure_storyboard_settings(api_base: str, aspect_ratio: str = "9:16", model: str = "nano banana pro", count: int = 1) -> bool:
+def ensure_storyboard_settings(api_base: str, aspect_ratio: str = "9:16", model: str = "nano banana 2.1", count: int = 1) -> bool:
     """Pre-checks and enforces Google Flow settings via 6969 backend."""
     try:
         ensure_main_project_view(api_base)
@@ -549,7 +549,7 @@ def ensure_storyboard_settings(api_base: str, aspect_ratio: str = "9:16", model:
 
 def ensure_image_mode(api_base: str, aspect_ratio: str = "9:16") -> bool:
     """Backwards-compatible alias for ensure_storyboard_settings."""
-    return ensure_storyboard_settings(api_base, aspect_ratio=aspect_ratio, model="nano banana pro", count=1)
+    return ensure_storyboard_settings(api_base, aspect_ratio=aspect_ratio, model="nano banana 2.1", count=1)
 
 def process_single_episode(
     story_path: str,
@@ -794,12 +794,15 @@ def process_single_episode(
                 out_path = item["output_path"]
 
                 if any(kw in str(prev_err).lower() for kw in ["unusual", "extension"]):
-                    log(f"\n  🚨 [AUTO-RECOVERY] Scene {sc_idx:02d} flagged Unusual Activity! Auto-reloading Flow tab and cooling down 8s...")
+                    log(f"\n  🚨 [AUTO-RECOVERY] Scene {sc_idx:02d} flagged Unusual Activity! Auto-reloading Flow tab and cooling down 15 minutes (900s)...")
                     try:
                         http_post(f"{args.api_base}/api/flow/reload-flow-tab", {}, timeout=15)
-                        time.sleep(8)
                     except Exception as e:
                         log(f"  ⚠️ Could not reload Flow tab: {e}")
+                    for m in range(15, 0, -1):
+                        log(f"     ⏳ Unusual activity cooldown: {m} minute(s) remaining before retry...")
+                        time.sleep(60)
+                    log("  🔄 15 minutes elapsed! Cooldown complete. Resuming generation...")
 
                 softened_prompt = soften_prompt_for_safety(item["prompt"], round_num=retry_round)
                 notify_status_server(story_num, ep_str, current_scene=sc_idx, action=f"กำลังปรับแก้และลองใหม่ฉาก {sc_idx:02d} (รอบ {retry_round}/{args.max_retries})...", status="FIXING", fixing_scene=sc_idx, failed_scenes=[{"scene_num": s[0], "error": s[1]} for s in failed_scenes])
@@ -892,7 +895,7 @@ def main():
         error_exit(f"Could not connect to FlowKit server at {args.api_base}: {e}")
 
     # Pre-check and enforce Google Flow storyboard settings (Image mode, Nano Banana Pro, aspect ratio, count=1)
-    ensure_storyboard_settings(args.api_base, aspect_ratio=args.aspect_ratio, model="nano banana pro", count=1)
+    ensure_storyboard_settings(args.api_base, aspect_ratio=args.aspect_ratio, model="nano banana 2.1", count=1)
 
     story_path = os.path.abspath(args.story_path)
     if not os.path.isdir(story_path):
