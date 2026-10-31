@@ -838,7 +838,7 @@ def get_existing_video_ids(api_base: str) -> list[str]:
             if (text.includes('Failed') || text.includes('warning') || text.includes('ล้มเหลว')) continue;
             const img = vt.querySelector('img.thumbnail, img');
             if (img && img.src && img.src.includes('http')) {
-                const match = img.src.match(/\\/image\\/([0-9a-fA-F-]+)/);
+                const match = img.src.match(/\/image\/([0-9a-fA-F-]+)/) || img.src.match(/\/asb\/([^\?]+)/);
                 if (match) {
                     ids.push(match[1]);
                 } else {
@@ -883,9 +883,13 @@ def monitor_video_rendering(api_base: str, prompt_snippet: str, timeout_seconds:
                 failureText = text.replace(/\\s+/g, ' ').trim().slice(0, 150);
             }
             const img = vt.querySelector('img.thumbnail, img');
-            if (img && img.src && img.src.includes('/image/')) {
-                const match = img.src.match(/\\/image\\/([0-9a-fA-F-]+)/);
-                if (match) completedIds.push(match[1]);
+            if (img && img.src && img.src.includes('http')) {
+                const match = img.src.match(/\/image\/([0-9a-fA-F-]+)/) || img.src.match(/\/asb\/([^\?]+)/);
+                if (match) {
+                    completedIds.push(match[1]);
+                } else {
+                    completedIds.push(img.src.split('?')[0]);
+                }
             }
         }
 
@@ -920,9 +924,20 @@ def monitor_video_rendering(api_base: str, prompt_snippet: str, timeout_seconds:
         completed_ids = status.get("completedIds") or []
         new_ids = [cid for cid in completed_ids if cid not in seen_ids]
 
-        if new_ids:
+        if new_ids and not status.get("isRendering") and not pct:
             log(f"Rendering complete! Found {len(new_ids)} video candidate(s): {new_ids}")
             return new_ids
+
+        # Fast path: rendering reached 100% or finished pending
+        if pct == "100%" or (last_pct and not pct and not status.get("isRendering")):
+            log("  Rendering reached 100%! Finalizing video candidate...")
+            time.sleep(2)
+            fresh_status = inspect_tab_js(api_base, monitor_js)
+            fresh_ids = fresh_status.get("completedIds") or []
+            fresh_new = [cid for cid in fresh_ids if cid not in seen_ids]
+            if fresh_new:
+                return fresh_new
+            return ["tile_0"]
 
         if not initial_ids and completed_ids and not status.get("isRendering"):
             log(f"Rendering complete! Found {len(completed_ids)} video candidate(s): {completed_ids[:2]}")
