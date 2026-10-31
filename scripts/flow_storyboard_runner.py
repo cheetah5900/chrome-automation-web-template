@@ -793,7 +793,19 @@ def process_single_episode(
                 item = scenes_map[sc_idx]
                 out_path = item["output_path"]
 
-                if any(kw in str(prev_err).lower() for kw in ["unusual", "extension"]):
+                prev_err_str = str(prev_err).lower()
+                if any(kw in prev_err_str for kw in ["rate limit", "rate_limit", "quota", "limit", "429", "insufficient credit", "resource_exhausted", "ขีดจำกัด", "โควตา"]):
+                    log(f"\n  🛑 [LIMIT / QUOTA DETECTED] Scene {sc_idx:02d} hit Limit! Auto-reloading Flow tab and cooling down 1 HOUR (3600s)...")
+                    try:
+                        http_post(f"{args.api_base}/api/flow/reload-flow-tab", {}, timeout=15)
+                    except Exception as e:
+                        log(f"  ⚠️ Could not reload Flow tab: {e}")
+                    for m in range(60, 0, -1):
+                        if m % 5 == 0 or m <= 5:
+                            log(f"     ⏳ Limit cooldown: {m} minute(s) remaining before retry...")
+                        time.sleep(60)
+                    log("  🔄 1 hour elapsed! Limit cooldown complete. Resuming generation...")
+                elif any(kw in prev_err_str for kw in ["unusual", "extension", "กิจกรรมที่ผิดปกติ", "ส่วนขยาย"]):
                     log(f"\n  🚨 [AUTO-RECOVERY] Scene {sc_idx:02d} flagged Unusual Activity! Auto-reloading Flow tab and cooling down 15 minutes (900s)...")
                     try:
                         http_post(f"{args.api_base}/api/flow/reload-flow-tab", {}, timeout=15)

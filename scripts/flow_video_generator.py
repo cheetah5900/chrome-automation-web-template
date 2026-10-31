@@ -772,10 +772,10 @@ select_storyboard_image_chip = attach_start_frame
 def ensure_video_settings(
     api_base: str,
     aspect: str = "9:16",
-    duration: int = 6,
-    submode: str = "เฟรม",
+    duration: int = 10,
+    submode: str = "ส่วนผสม",
     output_count: int = 1,
-    model: str = "lower priority"
+    model: str = "omni flash"
 ) -> bool:
     """Strictly verifies and locks Google Flow video settings via 6969 backend."""
     try:
@@ -799,14 +799,14 @@ def ensure_video_settings(
         return False
 
 
-def ensure_video_mode(api_base: str, aspect: str = "9:16", duration: int = 6, submode: str = "เฟรม", model: str = "lower priority") -> bool:
-    """Ensures Google Flow prompt box is toggled to Video mode, เฟรม, 9:16, 6 วินาที, x1 output count, Lower Priority."""
+def ensure_video_mode(api_base: str, aspect: str = "9:16", duration: int = 10, submode: str = "ส่วนผสม", model: str = "omni flash") -> bool:
+    """Ensures Google Flow prompt box is toggled to Video mode, ส่วนผสม (Ingredients), 9:16, 10 วินาที, x1 output count, Omni Flash."""
     return ensure_video_settings(api_base, aspect=aspect, duration=duration, submode=submode, output_count=1, model=model)
 
 
 def set_aspect_ratio(api_base: str, aspect: str = "16:9") -> bool:
-    """Sets video aspect ratio to 16:9 or 9:16, preserving x1 output count and 6s duration."""
-    return ensure_video_settings(api_base, aspect=aspect, duration=6, submode="เฟรม", output_count=1)
+    """Sets video aspect ratio to 16:9 or 9:16, preserving x1 output count, 10s duration, and ingredients mode."""
+    return ensure_video_settings(api_base, aspect=aspect, duration=10, submode="ส่วนผสม", output_count=1, model="omni flash")
 
 def submit_prompt_and_generate(api_base: str, prompt: str, aspect: str = "9:16") -> bool:
     """Types prompt and triggers generation using FlowKit CDP endpoint."""
@@ -818,8 +818,8 @@ def submit_prompt_and_generate(api_base: str, prompt: str, aspect: str = "9:16")
         "aspect_ratio": aspect,
         "is_video": True,
         "mode": "video",
-        "duration": 6,
-        "submode": "เฟรม"
+        "duration": 10,
+        "submode": "ส่วนผสม"
     })
     
     result_data = res.get("result", {})
@@ -965,12 +965,14 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
         }}
 
         function safeGoBack() {{
-            const backBtn = document.querySelector('button.back-button, button[aria-label*="Back button"], button[aria-label*="Back"], button[aria-label*="ย้อนกลับ"]') ||
-                            Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
-            if (backBtn) {{
-                backBtn.click();
-            }} else if (window.location.pathname.includes('/edit/')) {{
-                window.history.back();
+            if (window.location.pathname.includes('/edit/') || window.location.pathname.includes('/character/')) {{
+                const backBtn = document.querySelector('button[aria-label*="Back button to go to previous"], button.back-button') ||
+                                Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
+                if (backBtn) {{
+                    backBtn.click();
+                }} else {{
+                    window.history.back();
+                }}
             }}
         }}
 
@@ -1017,6 +1019,38 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
             candidateTiles = allTiles.slice(0, 10).map((t, i) => ({{ tile: t, index: i }}));
         }}
 
+        // Fast-path: If candidateTiles matched a specific tile, try More options on the tile directly
+        if (candidateTiles.length === 1 && candidateTiles[0].tile) {{
+            const moreBtn = candidateTiles[0].tile.querySelector('button[aria-label*="More"], button[aria-label*="ตัวเลือก"]');
+            if (moreBtn) {{
+                moreBtn.click();
+                await new Promise(r => setTimeout(r, 400));
+                const dlBtn = Array.from(document.querySelectorAll('.mat-mdc-menu-content button, [role="menuitem"]')).find(b => (b.innerText || '').includes('Download') || (b.innerText || '').includes('ดาวน์โหลด'));
+                if (dlBtn) {{
+                    dlBtn.click();
+                    await new Promise(r => setTimeout(r, 400));
+                    const p720 = Array.from(document.querySelectorAll('.mat-mdc-menu-content button, [role="menuitem"]')).find(b => (b.innerText || '').includes('720p') || (b.innerText || '').includes('Original size'));
+                    if (p720) {{
+                        p720.click();
+                        for (let w = 0; w < 35; w++) {{
+                            const raw = window._intercepted || [];
+                            for (let i = raw.length - 1; i >= 0; i--) {{
+                                const u = raw[i];
+                                if (typeof u === 'string' && u.includes('flow-content.google/video/')) {{
+                                    const backdrops = Array.from(document.querySelectorAll('.cdk-overlay-backdrop'));
+                                    backdrops.forEach(b => b.click());
+                                    return {{ success: true, url: u, verifiedInModal: false, mediaId: targetMid }};
+                                }}
+                            }}
+                            await new Promise(r => setTimeout(r, 100));
+                        }}
+                    }}
+                }}
+                const backdrops = Array.from(document.querySelectorAll('.cdk-overlay-backdrop'));
+                backdrops.forEach(b => b.click());
+            }}
+        }}
+
         for (const item of candidateTiles) {{
             const t = item.tile;
             const clickable = t.querySelector('flow-video-player, .container, img, video') || t;
@@ -1037,7 +1071,7 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
             }}
 
             // 2. Verify prompt if expected prompt was provided
-            if (expectedP && modalPrompt) {{
+            if (expectedP && modalPrompt && candidateTiles.length > 1) {{
                 const cleanModal = modalPrompt.toLowerCase().replace(/\\([^)]*\\)/g, '').replace(/\\s+/g, ' ').trim();
                 const cleanExpected = expectedP.replace(/\\([^)]*\\)/g, '').replace(/\\s+/g, ' ').trim();
 
@@ -1050,7 +1084,7 @@ def retrieve_signed_video_url_via_ui(api_base: str, media_id: str = "", prompt: 
                 const isMatch = (editMid && targetMid && editMid === targetMid) ||
                                 cleanModal.includes(cleanExpected.slice(0, 40)) ||
                                 cleanExpected.includes(cleanModal.slice(0, 40)) ||
-                                (expectedWords.length > 0 && (overlapCount / expectedWords.length) >= 0.35);
+                                (expectedWords.length > 0 && (overlapCount / expectedWords.length) >= 0.25);
 
                 if (!isMatch) {{
                     // Prompt mismatch: return to gallery safely and inspect next tile
@@ -1369,15 +1403,17 @@ def verify_tile_full_prompt_and_back(api_base: str, media_id: str, prompt_cache:
         const m = window.location.pathname.match(/\/edit\/([0-9a-fA-F-]+)/);
         const uuid = m ? m[1] : "";
 
-        // Always navigate back to gallery
-        const backBtn = document.querySelector('button.back-button, button[aria-label*="Back button"], button[aria-label*="Back"], button[aria-label*="ย้อนกลับ"]') ||
-                        Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
-        if (backBtn) {{
-            backBtn.click();
-        }} else {{
-            window.history.back();
+        // Always navigate back to gallery if in edit view
+        if (window.location.pathname.includes('/edit/') || window.location.pathname.includes('/character/')) {{
+            const backBtn = document.querySelector('button[aria-label*="Back button to go to previous"], button.back-button') ||
+                            Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('arrow_back'));
+            if (backBtn) {{
+                backBtn.click();
+            }} else {{
+                window.history.back();
+            }}
+            await new Promise(r => setTimeout(r, 600));
         }}
-        await new Promise(r => setTimeout(r, 600));
 
         return {{ success: true, media_id: targetMid, real_uuid: uuid, fullPrompt: fullPrompt }};
     }})()"""

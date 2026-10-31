@@ -25,6 +25,38 @@ _storyboard_active_state: dict[str, Any] = {
 # Cleared by the runner per batch session via /clear-dispatch-queue
 _dispatch_order_queue: list[dict] = []
 
+RATE_LIMIT_KEYWORDS = [
+    "rate limit", "rate_limit", "quota exceeded", "quota", "credit", "credits",
+    "too many requests", "limit reached", "insufficient", "โควตา", "เครดิต", "ขีดจำกัด"
+]
+
+async def _check_dom_rate_limit(client) -> Optional[dict]:
+    """Inspects the active Google Flow DOM for rate limit, credit exhaustion, or quota banners/dialogs."""
+    if not client or not client.connected:
+        return None
+    js = """(() => {
+        const errorNodes = Array.from(document.querySelectorAll(
+            'mat-snack-bar-container, .error-message, [class*="error"], [class*="snackbar"], ' +
+            '[role="alert"], [class*="toast"], mat-dialog-container, flow-error-tile, [class*="banner"]'
+        ));
+        for (const el of errorNodes) {
+            const txt = (el.innerText || '').trim();
+            if (!txt) continue;
+            if (/rate[ -]?limit|quota[ -]?exceeded|insufficient credit|no credit|out of credit|too many requests|ขีดจำกัด|โควตา|เครดิตหมด|ถึงขีดจำกัด/i.test(txt)) {
+                return { is_rate_limited: True, message: txt.slice(0, 200) };
+            }
+        }
+        return null;
+    })()"""
+    try:
+        res = await _eval_js_internal(client, js, timeout=3)
+        if isinstance(res, dict) and res.get("is_rate_limited"):
+            return res
+    except Exception as e:
+        logger.debug("Non-critical error checking DOM rate limit: %s", e)
+    return None
+
+
 
 async def _check_flow_busy(client, target_project_id: str, allow_same_project_queue: bool = False, max_queue: int = 15) -> Optional[JSONResponse]:
     """Checks both the in-process concurrency lock and the active Chrome tab.
@@ -190,6 +222,28 @@ async def extension_status():
         "connected": client.connected,
         "flow_key_present": client._flow_key is not None,
     }
+
+
+@router.get("/check-rate-limit")
+async def check_rate_limit_endpoint():
+    """Explicitly checks active Google Flow tab for any rate limit, credit exhaustion, or quota message."""
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "FlowKit extension not connected")
+    limit_info = await _check_dom_rate_limit(client)
+    if limit_info:
+        return {
+            "success": True,
+            "is_rate_limited": True,
+            "error": "RATE_LIMIT_EXCEEDED",
+            "message": limit_info.get("message", "Rate limit or quota exceeded")
+        }
+    return {
+        "success": True,
+        "is_rate_limited": False,
+        "message": "No rate limit detected"
+    }
+
 
 
 @router.post("/test-captcha")
@@ -1176,6 +1230,20 @@ async def dispatch_storyboard_prompt(body: DispatchStoryboardPromptRequest):
     if busy_response is not None:
         return busy_response
 
+    # Check for active rate/credit limit banner before submission
+    pre_limit = await _check_dom_rate_limit(client)
+    if pre_limit:
+        logger.warning("🛑 Google Flow rate/credit limit detected before dispatch: %s", pre_limit)
+        return JSONResponse(
+            status_code=429,
+            content={
+                "success": False,
+                "is_rate_limited": True,
+                "error": "RATE_LIMIT_EXCEEDED",
+                "message": pre_limit.get("message", "Google Flow rate or credit limit reached")
+            }
+        )
+
     captured_media_id = await _submit_flow_prompt_internal(
         client=client,
         prompt=body.prompt,
@@ -1184,6 +1252,21 @@ async def dispatch_storyboard_prompt(body: DispatchStoryboardPromptRequest):
         reference_images=body.reference_images,
         wait_after_submit=body.wait_after_submit
     )
+
+    # Post-submit rate limit check
+    post_limit = await _check_dom_rate_limit(client)
+    if post_limit:
+        logger.warning("🛑 Google Flow rate/credit limit detected after dispatch: %s", post_limit)
+        return JSONResponse(
+            status_code=429,
+            content={
+                "success": False,
+                "is_rate_limited": True,
+                "error": "RATE_LIMIT_EXCEEDED",
+                "message": post_limit.get("message", "Google Flow rate or credit limit reached")
+            }
+        )
+
 
     # Track dispatch order server-side with media_id for deterministic matching
     _dispatch_order_queue.append({
@@ -1282,11 +1365,17 @@ async def collect_storyboard_batch(body: CollectStoryboardBatchRequest):
             const pending = [...document.querySelectorAll('flow-pending-tile, [class*="pending-tile"]')];
             let errorText = '';
             let isUnusual = false;
-            const errorElements = [...document.querySelectorAll('flow-error-tile, [class*="error-tile"], [class*="error-card"], mat-snack-bar-container, .error-message, [class*="error-snackbar"], .cdk-overlay-container [role="alert"], [class*="toast"]')];
+            let isRateLimited = false;
+            let rateLimitMessage = '';
+            const errorElements = [...document.querySelectorAll('flow-error-tile, [class*="error-tile"], [class*="error-card"], mat-snack-bar-container, .error-message, [class*="error-snackbar"], .cdk-overlay-container [role="alert"], [class*="toast"], mat-dialog-container, [class*="banner"]')];
             for (const el of errorElements) {
                 const txt = (el.innerText || '').trim();
                 if (txt) {
-                    if (/unusual activity|browser extensions|กิจกรรมที่ผิดปกติ|ส่วนขยาย/i.test(txt)) {
+                    if (/rate[ -]?limit|quota[ -]?exceeded|insufficient credit|no credit|out of credit|too many requests|ขีดจำกัด|โควตา|เครดิตหมด|ถึงขีดจำกัด/i.test(txt)) {
+                        isRateLimited = true;
+                        rateLimitMessage = txt.slice(0, 200);
+                        break;
+                    } else if (/unusual activity|browser extensions|กิจกรรมที่ผิดปกติ|ส่วนขยาย/i.test(txt)) {
                         isUnusual = true;
                         errorText = 'UNUSUAL_ACTIVITY_EXTENSION_ERROR: ' + txt.slice(0, 150);
                         break;
@@ -1325,7 +1414,9 @@ async def collect_storyboard_batch(body: CollectStoryboardBatchRequest):
                 pendingPcts: pending.map(p => (p.innerText || '').match(/(\d+)%/)?.[1]).filter(Boolean),
                 tiles: tileData,
                 errorText: errorText,
-                isUnusual: isUnusual
+                isUnusual: isUnusual,
+                isRateLimited: isRateLimited,
+                rateLimitMessage: rateLimitMessage
             };
         })()"""
 
@@ -1333,6 +1424,19 @@ async def collect_storyboard_batch(body: CollectStoryboardBatchRequest):
         pending_count = poll_status.get("pendingCount", 0)
         error_text = poll_status.get("errorText") or ""
         tiles = poll_status.get("tiles") or []
+
+        if poll_status.get("isRateLimited"):
+            rl_msg = poll_status.get("rateLimitMessage") or "Rate limit / quota exceeded"
+            logger.warning("🛑 [RATE LIMIT DETECTED] Google Flow reached rate/credit limit during batch render: %s", rl_msg)
+            for s in body.scenes:
+                if s.scene_num not in completed_scene_nums:
+                    realtime_results.append({
+                        "scene_num": s.scene_num,
+                        "success": False,
+                        "is_rate_limited": True,
+                        "error": f"RATE_LIMIT_EXCEEDED: {rl_msg}"
+                    })
+            break
 
         if poll_status.get("isUnusual") or "unusual activity" in error_text.lower():
             logger.warning("🚨 [UNUSUAL ACTIVITY DETECTED] Google Flow flagged extension / unusual activity! Auto-reloading tab...")
@@ -1352,6 +1456,7 @@ async def collect_storyboard_batch(body: CollectStoryboardBatchRequest):
 
         if error_text and any(w in error_text.lower() for w in ["policy", "violate", "safety", "guideline", "ละเมิด", "ไม่สามารถสร้าง", "นโยบาย"]):
             logger.warning("Safety policy error detected during batch render: %s", error_text)
+
 
         new_tiles = [
             t for t in tiles
@@ -1487,13 +1592,16 @@ async def collect_storyboard_batch(body: CollectStoryboardBatchRequest):
 
     results.sort(key=lambda x: x.get("scene_num", 0))
     successful_count = sum(1 for r in results if r.get("success"))
+    is_batch_rate_limited = any(r.get("is_rate_limited") for r in results)
 
     return {
         "success": successful_count > 0,
+        "is_rate_limited": is_batch_rate_limited,
         "collected_count": successful_count,
         "total_expected": len(body.scenes),
         "results": results
     }
+
 
 
 @router.post("/generate-storyboard")
@@ -1582,11 +1690,17 @@ async def generate_storyboard(body: GenerateStoryboardRequest):
                     const pending = [...document.querySelectorAll('flow-pending-tile, [class*="pending-tile"]')];
                     let errorText = '';
                     let isUnusual = false;
-                    const errorElements = [...document.querySelectorAll('flow-error-tile, [class*="error-tile"], [class*="error-card"], mat-snack-bar-container, .error-message, [class*="error-snackbar"], .cdk-overlay-container [role="alert"], [class*="toast"]')];
+                    let isRateLimited = false;
+                    let rateLimitMessage = '';
+                    const errorElements = [...document.querySelectorAll('flow-error-tile, [class*="error-tile"], [class*="error-card"], mat-snack-bar-container, .error-message, [class*="error-snackbar"], .cdk-overlay-container [role="alert"], [class*="toast"], mat-dialog-container, [class*="banner"]')];
                     for (const el of errorElements) {
                         const txt = (el.innerText || '').trim();
                         if (txt) {
-                            if (/unusual activity|browser extensions|กิจกรรมที่ผิดปกติ|ส่วนขยาย/i.test(txt)) {
+                            if (/rate[ -]?limit|quota[ -]?exceeded|insufficient credit|no credit|out of credit|too many requests|ขีดจำกัด|โควตา|เครดิตหมด|ถึงขีดจำกัด/i.test(txt)) {
+                                isRateLimited = true;
+                                rateLimitMessage = txt.slice(0, 200);
+                                break;
+                            } else if (/unusual activity|browser extensions|กิจกรรมที่ผิดปกติ|ส่วนขยาย/i.test(txt)) {
                                 isUnusual = true;
                                 errorText = 'UNUSUAL_ACTIVITY_EXTENSION_ERROR: ' + txt.slice(0, 150);
                                 break;
@@ -1608,13 +1722,20 @@ async def generate_storyboard(body: GenerateStoryboardRequest):
                         pendingPcts: pending.map(p => (p.innerText || '').match(/(\d+)%/)?.[1]).filter(Boolean),
                         tiles: tileData,
                         errorText: errorText,
-                        isUnusual: isUnusual
+                        isUnusual: isUnusual,
+                        isRateLimited: isRateLimited,
+                        rateLimitMessage: rateLimitMessage
                     };
                 })()"""
                 render_status = await _eval_js_internal(client, status_js) or {}
                 pending_count = render_status.get("pendingCount", 0)
                 error_text = render_status.get("errorText") or ""
                 tiles = render_status.get("tiles") or []
+
+                if render_status.get("isRateLimited"):
+                    rl_msg = render_status.get("rateLimitMessage") or "Rate limit / quota exceeded"
+                    logger.warning("🛑 [RATE LIMIT DETECTED] Google Flow reached rate/credit limit during storyboard generate: %s", rl_msg)
+                    raise HTTPException(429, f"RATE_LIMIT_EXCEEDED: {rl_msg}")
 
                 if render_status.get("isUnusual") or (error_text and "unusual activity" in error_text.lower()):
                     logger.warning("🚨 [UNUSUAL ACTIVITY DETECTED] Auto-reloading Google Flow tab to reset session and reCAPTCHA...")
@@ -1627,6 +1748,7 @@ async def generate_storyboard(body: GenerateStoryboardRequest):
 
                 if error_text and any(w in error_text.lower() for w in ["policy", "violate", "safety", "guideline", "ละเมิด", "ไม่สามารถสร้าง", "นโยบาย"]):
                     raise HTTPException(422, f"Safety policy block detected: {error_text}")
+
 
                 # Strictly filter for NEW tiles that did not exist before this prompt submission
                 new_tiles = [

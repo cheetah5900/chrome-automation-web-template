@@ -6,6 +6,7 @@ import subprocess
 import argparse
 import urllib.parse
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Optional
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -131,30 +132,11 @@ def get_browser_window_pid(port: int = 9222) -> Optional[int]:
         return None
 
 def focus_9222_browser_tab(driver, port: int | None = None) -> None:
-    """Focuses the Chrome window directly through CDP and native macOS NSRunningApplication by PID."""
-    target_port = port or getattr(browser_manager, '_current_port', None) or 9222
+    """Safely ensures active tab focus without stealing user screen focus from macOS desktop."""
     if driver:
         try:
             ensure_active_window(driver)
             driver.execute_script("window.focus();")
-            driver.execute_cdp_cmd('Page.bringToFront', {})
-        except Exception:
-            pass
-
-    if sys.platform != "darwin":
-        return
-
-    pid = get_browser_window_pid(target_port)
-    if pid:
-        jxa_script = f'''
-        ObjC.import('AppKit');
-        var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid});
-        if (app) {{
-            app.activateWithOptions($.NSApplicationActivateAllWindows | $.NSApplicationActivateIgnoringOtherApps);
-        }}
-        '''
-        try:
-            subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa_script], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
 
@@ -351,16 +333,35 @@ def step_1_open_composer(driver, composer_url: str) -> bool:
     return True
 
 def step_2_upload_video(driver, video_path: str) -> bool:
-    """Step 2: Thoroughly poll for 'Add video' button, click immediately when ready, and send video file path."""
-    focus_9222_browser_tab(driver, port=9222)
-    time.sleep(0.1)
-
+    """Step 2: Uploads video silently without opening system dialog or stealing window focus."""
     if not os.path.exists(video_path):
         raise FileNotFoundError(f"ไม่พบไฟล์วิดีโอ: {video_path}")
 
-    log(f"[Meta Step 2] กำลังตรวจสอบความพร้อมของปุ่ม 'Add video' บนหน้าจอ...")
+    log(f"[Meta Step 2] กำลังเตรียมอัปโหลดไฟล์วิดีโอ (โหมดเบื้องหลัง Stealth): {os.path.basename(video_path)}")
 
-    # Loop check: thoroughly locate visible, enabled Add video button
+    # 1. Install stealth interceptor for input[type="file"]
+    driver.execute_script('''
+        window.__stealthInput = null;
+        const origClick = HTMLInputElement.prototype.click;
+        HTMLInputElement.prototype.click = function() {
+            if (this.type === "file") {
+                this.id = "meta_stealth_file_input";
+                this.style.display = "block";
+                this.style.opacity = "0.01";
+                this.style.position = "fixed";
+                this.style.top = "0px";
+                this.style.left = "0px";
+                if (!document.body.contains(this)) {
+                    document.body.appendChild(this);
+                }
+                window.__stealthInput = this;
+                return;
+            }
+            return origClick.apply(this, arguments);
+        };
+    ''')
+
+    # 2. Locate and click Add video button
     target_btn = fast_poll(driver, '''
         const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
         const direct = allBtns.find(b => {
@@ -368,7 +369,7 @@ def step_2_upload_video(driver, video_path: str) -> bool:
             const rect = b.getBoundingClientRect();
             const isVis = rect.width > 10 && rect.height > 10;
             const isEnabled = b.getAttribute('aria-disabled') !== 'true';
-            return isVis && isEnabled && (txt.includes('Add video') || txt.includes('Add Video') || txt.includes('Upload video'));
+            return isVis && isEnabled && (txt.includes('Add video') || txt.includes('Add Video') || txt.includes('Upload video') || txt.includes('เพิ่มวิดีโอ'));
         });
         if (direct) return direct;
 
@@ -392,13 +393,27 @@ def step_2_upload_video(driver, video_path: str) -> bool:
         raise RuntimeError("ไม่พบปุ่ม Add video ที่พร้อมคลิกบนหน้าจอ (หมดเวลา 35 วินาที)")
 
     try:
-        ActionChains(driver).move_to_element(target_btn).pause(0.05).click().perform()
-    except Exception:
         driver.execute_script("arguments[0].click();", target_btn)
-    log(f"[Meta Step 2] คลิกปุ่ม 'Add video' สำเร็จ -> กำลังส่งไฟล์วิดีโอผ่าน Dialog: {video_path}")
-    upload_macos_file_dialog_fast(video_path, port=9222)
+    except Exception:
+        ActionChains(driver).move_to_element(target_btn).pause(0.05).click().perform()
 
-    # Loop check: poll until video is received / upload is recognized
+    time.sleep(0.5)
+
+    # 3. Locate stealth file input and send file path directly
+    stealth_el = None
+    try:
+        stealth_el = driver.find_element(By.ID, "meta_stealth_file_input")
+    except Exception:
+        pass
+
+    if stealth_el:
+        stealth_el.send_keys(video_path)
+        log(f"[Meta Step 2] ✅ ส่งไฟล์วิดีโอเข้า Input สำเร็จแบบเงียบ (ไม่แย่งโฟกัสหน้าจอ)")
+    else:
+        log("[Meta Step 2] ⚠️ ไม่พบ stealth input -> ลอง fallback ผ่าน Dialog...")
+        upload_macos_file_dialog_fast(video_path, port=9222)
+
+    # 4. Loop check: poll until video is received / upload is recognized
     upload_started = fast_poll(driver, '''
         const hasVideo = !!document.querySelector('video, div[role="progressbar"], div[class*="thumbnail" i], div[class*="preview" i]');
         const shareActive = !!Array.from(document.querySelectorAll('div[role="button"], button')).find(b => b.innerText && b.innerText.trim().startsWith('Share') && b.getAttribute('aria-disabled') !== 'true');
@@ -408,7 +423,7 @@ def step_2_upload_video(driver, video_path: str) -> bool:
     if upload_started:
         log(f"[Meta Step 2] ✅ อัปโหลดวิดีโอเข้าระบบเรียบร้อย: {os.path.basename(video_path)}")
     else:
-        log(f"[Meta Step 2] ✅ ส่งคำสั่งเลือกไฟล์วิดีโอผ่าน Dialog เรียบร้อย: {os.path.basename(video_path)}")
+        log(f"[Meta Step 2] ✅ ส่งคำสั่งเลือกไฟล์วิดีโอเรียบร้อย: {os.path.basename(video_path)}")
     return True
 
 def step_3_insert_caption(driver, caption: str) -> bool:
@@ -895,33 +910,67 @@ def step_5_set_schedule(driver, scheduled_dt_str: str) -> bool:
             ''', timeout=5.0, poll_interval=0.2, js_args=[target_day, target_month_name, target_year])
 
             # 2. Set Hours for ALL available platforms
-            hours_inputs = driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="hours"]')
+            hours_inputs = driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="hours"], input[aria-label*="hour" i], input[aria-label*="ชั่วโมง"]')
+            mins_inputs = driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="minutes"], input[aria-label*="minute" i], input[aria-label*="นาที"]')
+
+            if not hours_inputs or not mins_inputs:
+                spinbuttons = driver.find_elements(By.CSS_SELECTOR, 'input[role="spinbutton"], input[type="number"]')
+                if len(spinbuttons) >= 2:
+                    if not hours_inputs:
+                        hours_inputs = [spinbuttons[0]]
+                    if not mins_inputs:
+                        mins_inputs = [spinbuttons[1]]
+
             for h_input in hours_inputs:
+                try:
+                    driver.execute_script("arguments[0].focus(); arguments[0].select();", h_input)
+                except Exception:
+                    pass
                 try:
                     h_input.click()
                 except Exception:
                     driver.execute_script("arguments[0].click();", h_input)
                 time.sleep(0.05)
-                h_input.send_keys(Keys.BACKSPACE, Keys.BACKSPACE, hour_str)
+                h_input.send_keys(Keys.COMMAND, "a")
+                h_input.send_keys(Keys.BACKSPACE, hour_str)
+                driver.execute_script("""
+                    arguments[0].value = arguments[1];
+                    arguments[0].dispatchEvent(new Event('input', { bubbles: true }));
+                    arguments[0].dispatchEvent(new Event('change', { bubbles: true }));
+                    arguments[0].dispatchEvent(new Event('blur', { bubbles: true }));
+                """, h_input, hour_str)
 
             # 3. Set Minutes for ALL available platforms
-            mins_inputs = driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="minutes"]')
             for m_input in mins_inputs:
+                try:
+                    driver.execute_script("arguments[0].focus(); arguments[0].select();", m_input)
+                except Exception:
+                    pass
                 try:
                     m_input.click()
                 except Exception:
                     driver.execute_script("arguments[0].click();", m_input)
                 time.sleep(0.05)
-                m_input.send_keys(Keys.BACKSPACE, Keys.BACKSPACE, min_str)
+                m_input.send_keys(Keys.COMMAND, "a")
+                m_input.send_keys(Keys.BACKSPACE, min_str)
+                driver.execute_script("""
+                    arguments[0].value = arguments[1];
+                    arguments[0].dispatchEvent(new Event('input', { bubbles: true }));
+                    arguments[0].dispatchEvent(new Event('change', { bubbles: true }));
+                    arguments[0].dispatchEvent(new Event('blur', { bubbles: true }));
+                """, m_input, min_str)
 
             # Loop check: verify all hours and minutes values
-            fast_poll(driver, '''
-                const hList = Array.from(document.querySelectorAll('input[aria-label="hours"]'));
-                const mList = Array.from(document.querySelectorAll('input[aria-label="minutes"]'));
-                const hOk = hList.length > 0 && hList.every(h => (h.getAttribute('aria-valuenow') || h.value) === arguments[0]);
-                const mOk = mList.length > 0 && mList.every(m => (m.getAttribute('aria-valuenow') || m.value) === arguments[1]);
-                return hOk && mOk;
-            ''', timeout=5.0, poll_interval=0.2, js_args=[hour_str, min_str])
+            try:
+                fast_poll(driver, '''
+                    const hList = Array.from(document.querySelectorAll('input[aria-label="hours"], input[role="spinbutton"]'));
+                    const mList = Array.from(document.querySelectorAll('input[aria-label="minutes"], input[role="spinbutton"]'));
+                    const hOk = hList.length > 0 && hList.some(h => (h.getAttribute('aria-valuenow') || h.value) === arguments[0]);
+                    const mOk = mList.length > 0 && mList.some(m => (m.getAttribute('aria-valuenow') || m.value) === arguments[1]);
+                    return hOk && mOk;
+                ''', timeout=3.0, poll_interval=0.2, js_args=[hour_str, min_str])
+            except Exception:
+                pass
 
             # Commit input values, trigger React validation, and close lingering calendar overlays
             driver.execute_script('''
@@ -1212,6 +1261,105 @@ def debug_date_tab_out(driver, platform_idx: str = "all") -> dict[str, Any]:
 def debug_date_full_simulate(driver, date_str: str, platform_idx: str = "all") -> dict[str, Any]:
     return debug_date_calendar_full_flow(driver, date_val=date_str, platform_idx=platform_idx)
 
+def step_set_playlist(driver, playlist_name: str) -> bool:
+    """Step 5.5: Toggle on 'Add to playlist' switch if needed and select the target playlist from combobox."""
+    if not playlist_name or not str(playlist_name).strip():
+        return True
+
+    playlist_clean = str(playlist_name).strip()
+    log(f"[Meta Step Playlist] กำลังตั้งค่า Playlist: '{playlist_clean}'...")
+
+    # 1. Locate and toggle on 'Add to playlist' switch if not already enabled
+    toggled = fast_poll(driver, '''
+        const toggle = document.querySelector('input[aria-label="Add to playlist"][role="switch"], input[role="switch"][aria-label*="playlist" i]');
+        if (toggle) {
+            const wasChecked = toggle.getAttribute("aria-checked") === "true";
+            if (!wasChecked) {
+                toggle.click();
+            }
+            return { ok: true, nowChecked: toggle.getAttribute("aria-checked") };
+        }
+        // Fallback: look for text "Add to playlist"
+        const headings = Array.from(document.querySelectorAll("span, div, h2, h3")).filter(el => {
+            const t = (el.innerText || '').trim();
+            return (t === 'Add to playlist' || t.includes('เพลย์ลิสต์')) && el.children.length === 0;
+        });
+        for (const h of headings) {
+            let p = h.parentElement;
+            for (let i = 0; i < 5 && p; i++) {
+                const sw = p.querySelector('input[type="checkbox"], [role="switch"]');
+                if (sw) {
+                    const wasChecked = sw.getAttribute("aria-checked") === "true";
+                    if (!wasChecked) sw.click();
+                    return { ok: true, nowChecked: sw.getAttribute("aria-checked") };
+                }
+                p = p.parentElement;
+            }
+        }
+        return null;
+    ''', timeout=15.0, poll_interval=0.3)
+
+    if not toggled:
+        log("[Meta Step Playlist Warning] ไม่พบสวิตช์ 'Add to playlist' บนหน้าจอ")
+        return False
+
+    time.sleep(1.0)
+
+    # 2. Click the combobox to open the playlists listbox
+    combo_clicked = fast_poll(driver, '''
+        const combo = document.querySelector('div[role="combobox"][aria-haspopup="listbox"], [aria-haspopup="listbox"]');
+        if (combo) {
+            combo.click();
+            return true;
+        }
+        return false;
+    ''', timeout=10.0, poll_interval=0.3)
+
+    if not combo_clicked:
+        log("[Meta Step Playlist Warning] ไม่พบกล่องเลือก Playlist (Combobox)")
+        return False
+
+    time.sleep(0.8)
+
+    # 3. Find and click the target option
+    escaped_target = playlist_clean.replace('"', '\\"')
+    opt_selected = driver.execute_script(f'''
+        const targetText = "{escaped_target}".toLowerCase();
+        const options = Array.from(document.querySelectorAll('[role="option"]'));
+        const found = options.find(o => (o.innerText || '').toLowerCase().includes(targetText));
+        if (found) {{
+            found.click();
+            return {{ ok: true, text: found.innerText }};
+        }}
+        return {{ ok: false, count: options.length }};
+    ''')
+
+    if opt_selected and opt_selected.get("ok"):
+        log(f"[Meta Step Playlist] ✅ เลือก Playlist '{playlist_clean}' สำเร็จ: {opt_selected.get('text')}")
+        time.sleep(0.5)
+        return True
+    else:
+        log(f"[Meta Step Playlist Warning] ไม่พบ Playlist '{playlist_clean}' ในรายการตัวเลือก")
+        try:
+            driver.execute_script('''
+                const escEvt = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true });
+                document.dispatchEvent(escEvt);
+            ''')
+        except Exception:
+            pass
+        return False
+
+def _save_step6_screenshot(driver, tag: str) -> None:
+    """Saves a debug screenshot of the composer to runtime/meta_debug for Step 6 diagnosis."""
+    try:
+        out_dir = Path(__file__).resolve().parent.parent / "runtime" / "meta_debug"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"step6_{tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        driver.save_screenshot(str(path))
+        log(f"[Meta Step 6] 📸 บันทึกภาพหน้าจอ: {path}")
+    except Exception as e:
+        log(f"[Meta Step 6] Screenshot error: {e}")
+
 def step_6_submit_schedule(driver) -> bool:
     """Step 6: Submit schedule button using verified semantic targeting."""
     return _real_step_6_submit_schedule(driver)
@@ -1239,7 +1387,7 @@ def _real_step_6_submit_schedule(driver) -> bool:
         // Helper to check if button text matches submit action (Schedule / Share)
         const isSubmitText = (t) => {
             const clean = (t || '').trim().toLowerCase().replace(/\\s+/g, ' ');
-            const isOption = clean.includes('option') || clean.includes('ตัวเลือก');
+            const isOption = clean.includes('option') || clean.includes('ตัวเลือก') || clean.includes('draft') || clean.includes('ฉบับร่าง');
             if (isOption) return false;
             return clean === 'schedule' || clean.startsWith('schedule') || clean.includes('schedule')
                 || clean === 'กำหนดเวลา' || clean.startsWith('กำหนดเวลา') || clean.includes('กำหนดเวลา')
@@ -1308,7 +1456,7 @@ def _real_step_6_submit_schedule(driver) -> bool:
             const allBtns = Array.from(document.querySelectorAll('button, div[role="button"]'));
             const isSubmitText = (t) => {
                 const clean = (t || '').trim().toLowerCase().replace(/\\s+/g, ' ');
-                const isOption = clean.includes('option') || clean.includes('ตัวเลือก');
+                const isOption = clean.includes('option') || clean.includes('ตัวเลือก') || clean.includes('draft') || clean.includes('ฉบับร่าง');
                 if (isOption) return false;
                 return clean === 'schedule' || clean.startsWith('schedule') || clean.includes('schedule')
                     || clean === 'กำหนดเวลา' || clean.startsWith('กำหนดเวลา') || clean.includes('กำหนดเวลา')
@@ -1340,29 +1488,66 @@ def _real_step_6_submit_schedule(driver) -> bool:
         ''', timeout=5.0, poll_interval=0.2)
 
     if sched_submit_el:
+        # Wait up to 10s if button is temporarily aria-disabled
+        is_enabled = False
+        for _ in range(20):
+            if sched_submit_el.get_attribute("aria-disabled") != "true" and not sched_submit_el.get_attribute("disabled"):
+                is_enabled = True
+                break
+            time.sleep(0.5)
+
+        _save_step6_screenshot(driver, "before_click")
+        if not is_enabled:
+            raise RuntimeError("ปุ่ม Schedule ยังกดไม่ได้ (disabled) หลังรอ 10 วินาที - วัน/เวลาอาจยังไม่ถูกบันทึก")
+
         try:
-            ActionChains(driver).move_to_element(sched_submit_el).pause(0.15).click().perform()
+            driver.execute_script("arguments[0].click();", sched_submit_el)
         except Exception:
-            pass
-        driver.execute_script("""
-            arguments[0].scrollIntoView({block: 'nearest'});
-            arguments[0].dispatchEvent(new MouseEvent('mousedown', {bubbles: true}));
-            arguments[0].dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
-            arguments[0].click();
-        """, sched_submit_el)
+            try:
+                ActionChains(driver).move_to_element(sched_submit_el).pause(0.1).click().perform()
+            except Exception:
+                pass
     else:
         raise RuntimeError("ไม่พบปุ่ม Schedule ยืนยันที่พร้อมคลิก (กรุณาตรวจสอบว่ากรอกวัน-เวลาถูกต้อง)")
 
     log("[Meta Step 6] ✅ กดปุ่ม Schedule ยืนยันเรียบร้อยแล้ว (กำลังรอการบันทึกข้อมูลโพสต์)...")
-    time.sleep(2.0)
+    time.sleep(3.0)
 
-    # Fast poll for modal closure / submission confirmation
-    fast_poll(driver, '''
-        const onPlanner = window.location.href.includes('planner') || window.location.href.includes('posts');
-        const modalClosed = !document.querySelector('div[role="textbox"][contenteditable="true"]') &&
-                            !Array.from(document.querySelectorAll('div, span')).find(el => el.innerText && el.innerText.trim() === 'Scheduling options');
-        return onPlanner || modalClosed;
-    ''', timeout=25.0, poll_interval=0.3)
+    # Poll for navigation away from composer, or click 'Done' in Reel scheduled popup
+    confirmed = False
+    for _ in range(40):
+        try:
+            done_clicked = driver.execute_script('''
+                const btns = Array.from(document.querySelectorAll('div[role="button"], button'));
+                const doneBtn = btns.find(b => {
+                    const t = (b.innerText || '').trim().toLowerCase();
+                    return (t === 'done' || t === 'เรียบร้อย' || t === 'เสร็จสิ้น') && b.offsetWidth > 0;
+                });
+                if (doneBtn) {
+                    doneBtn.click();
+                    return true;
+                }
+                return false;
+            ''')
+            if done_clicked:
+                log("[Meta Step 6] ✅ ตรวจพบและคลิกปุ่ม Done (Reel scheduled) สำเร็จ")
+                time.sleep(2.0)
+                confirmed = True
+                break
+        except Exception:
+            pass
+        curr_href = (driver.current_url or "").lower()
+        if any(k in curr_href for k in ['planner', 'posts', 'content_calendar']) or 'reels_composer' not in curr_href:
+            confirmed = True
+            break
+        time.sleep(1.0)
+
+    if not confirmed:
+        _save_step6_screenshot(driver, "not_confirmed")
+        raise RuntimeError("กดปุ่ม Schedule แล้วแต่ไม่พบการยืนยันจาก Meta (ยังค้างอยู่หน้า Composer)")
+
+    # Extra safety delay so Facebook finishes saving
+    time.sleep(5.0)
 
     log("[Meta Step 6] ✅ การตั้งเวลาโพสต์เสร็จสมบูรณ์")
     return True
@@ -1421,6 +1606,154 @@ def step_7_view_scheduled(driver, composer_url: str) -> bool:
     log(f"[Meta Step 7] ✅ เปิดหน้ารายการ Scheduled Posts สำเร็จ: {sched_url}")
     return True
 
+def delete_scheduled_post(driver, index: int = 0) -> dict[str, Any]:
+    """
+    Deletes a video from the Meta Business Suite Scheduled Posts page.
+    - Strictly checks the currently open tab without switching windows or stealing screen focus.
+    - If not on the scheduled posts page, halts immediately and prompts the user.
+    """
+    from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.webdriver.support import expected_conditions as EC
+
+    if not driver:
+        raise RuntimeError("WebDriver instance is None")
+
+    # 1. Strictly check current window URL without searching or switching windows
+    try:
+        current_url = driver.current_url or ""
+    except Exception as e:
+        raise RuntimeError(f"ไม่สามารถตรวจสอบหน้าต่างปัจจุบันได้: {e}")
+
+    is_meta_domain = "business.facebook.com" in current_url
+    is_sched_url = "scheduled_posts" in current_url
+
+    is_scheduled_tab = False
+    if is_meta_domain:
+        try:
+            is_scheduled_tab = driver.execute_script("""
+                const url = window.location.href;
+                if (url.includes('scheduled_posts')) return true;
+                const schedTab = Array.from(document.querySelectorAll('[role="tab"]')).find(t => (t.innerText || '').trim() === 'Scheduled');
+                if (schedTab && schedTab.getAttribute('aria-selected') === 'true') return true;
+                return false;
+            """)
+        except Exception:
+            is_scheduled_tab = False
+
+    if not (is_sched_url or is_scheduled_tab):
+        raise ValueError(
+            f"เบราว์เซอร์ไม่ได้อยู่ที่หน้า Meta Scheduled Posts (ปัจจุบันอยู่ที่: '{current_url}') "
+            "ระบบหยุดการทำงานทันที กรุณาเปิดหน้า Scheduled Posts บนแท็บของท่านแล้วลองใหม่อีกครั้ง"
+        )
+
+    log("[Meta Delete] 🔍 ตรวจสอบพบว่าอยู่บนหน้า Scheduled Posts ปัจจุบันเรียบร้อย (ทำงานแบบเบื้องหลังไม่ดึงหน้าจอ)")
+
+    # Step 2: Delete via row dropdown menu (Reels standard) or Actions drawer
+    log(f"[Meta Delete] กำลังเปิดเมนูของโพสต์รายการที่ {index + 1}...")
+    opened = driver.execute_script("""
+        const targetIdx = arguments[0];
+        const dropdowns = Array.from(document.querySelectorAll('*')).filter(el => (el.innerText || '').trim() === 'Open Drop-down');
+        if (dropdowns.length > targetIdx) {
+            const dd = dropdowns[targetIdx];
+            const btn = dd.closest('button, [role="button"]') || dd.parentElement;
+            btn.click();
+            return true;
+        }
+        return false;
+    """, index)
+
+    if opened:
+        time.sleep(1.0)
+        # Try clicking Manage post to open submenu
+        mp_clicked = driver.execute_script("""
+            const mp = Array.from(document.querySelectorAll('*')).find(el => 
+                (el.innerText || '').trim().startsWith('Manage post') && 
+                (el.getAttribute('role') === 'button' || el.getAttribute('role') === 'menuitem' || el.tagName === 'BUTTON' || (el.parentElement && el.parentElement.getAttribute('role') === 'button'))
+            );
+            if (mp) {
+                mp.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+                mp.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+                mp.click();
+                return true;
+            }
+            return false;
+        """)
+        time.sleep(1.0)
+
+        # Try clicking Delete post in submenu
+        dp_clicked = driver.execute_script("""
+            const dp = Array.from(document.querySelectorAll('*')).find(el => (el.innerText || '').trim() === 'Delete post');
+            if (dp) {
+                const btn = dp.querySelector('.x1i10hfl') || dp.closest('.x1i10hfl') || dp;
+                btn.click();
+                return true;
+            }
+            return false;
+        """)
+        time.sleep(1.2)
+
+        # Confirm Delete in dialog if dialog is open
+        dialog_confirmed = driver.execute_script("""
+            const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+            if (dialog) {
+                const btn = Array.from(dialog.querySelectorAll('button, div[role="button"]')).find(b => (b.innerText || '').trim() === 'Delete' || (b.innerText || '').trim() === 'ลบ');
+                if (btn) {
+                    btn.click();
+                    return { ok: true, text: dialog.innerText.slice(0, 100) };
+                }
+            }
+            return null;
+        """)
+        if dialog_confirmed:
+            log("[Meta Delete] ✅ กดยืนยันการลบเรียบร้อยแล้ว กำลังรอระบบบันทึกผล...")
+            time.sleep(3.0)
+            return {
+                "ok": True,
+                "message": "ลบวิดีโอที่ตั้งเวลาไว้ในหน้า Scheduled สำเร็จเรียบร้อย",
+                "dialog": dialog_confirmed.get("text", "")
+            }
+
+    # Step 3 Fallback: Locate and click Actions button in drawer if open
+    log("[Meta Delete] ⚙️ กำลังตรวจสอบเมนู Actions ใน Drawer...")
+    action_btns = WebDriverWait(driver, 4).until(
+        EC.presence_of_all_elements_located((By.XPATH, "//div[text()='Actions']/ancestor::*[@role='button'][1] | //*[@aria-label='Actions']"))
+    )
+    driver.execute_script("arguments[0].click();", action_btns[0])
+    time.sleep(1.0)
+
+    # Step 4: Locate and click Delete post
+    log("[Meta Delete] 🗑️ กำลังเลือกเมนู Delete post...")
+    del_items = WebDriverWait(driver, 4).until(
+        EC.presence_of_all_elements_located((By.XPATH, "//*[@role='menuitem'][contains(., 'Delete post')]"))
+    )
+    driver.execute_script("arguments[0].click();", del_items[0])
+    time.sleep(1.5)
+
+    # Step 5: Locate confirmation dialog and confirm Delete
+    log("[Meta Delete] ⚠️ ตรวจสอบหน้าต่างยืนยันการลบ...")
+    dialogs = WebDriverWait(driver, 4).until(
+        EC.presence_of_all_elements_located((By.XPATH, "//*[@role='dialog' or @aria-modal='true']"))
+    )
+    dialog = dialogs[-1]
+    dialog_text = dialog.text.strip().replace('\n', ' ')
+
+    confirm_btns = dialog.find_elements(By.XPATH, ".//div[@role='button' or self::button][normalize-space()='Delete' or normalize-space()='ลบ']")
+    if not confirm_btns:
+        confirm_btns = [b for b in dialog.find_elements(By.XPATH, ".//div[@role='button' or self::button]") if b.text.strip() == 'Delete']
+
+    if not confirm_btns:
+        raise RuntimeError("ไม่พบปุ่มยืนยัน Delete ในหน้าต่างแจ้งเตือน")
+
+    driver.execute_script("arguments[0].click();", confirm_btns[0])
+    log("[Meta Delete] ✅ กดยืนยันการลบเรียบร้อยแล้ว กำลังรอระบบบันทึกผล...")
+    time.sleep(2.5)
+
+    return {
+        "ok": True,
+        "message": "ลบวิดีโอที่ตั้งเวลาไว้ในหน้า Scheduled สำเร็จเรียบร้อย",
+        "dialog": dialog_text
+    }
+
 # ==============================================================================
 # Full Single Post & Batch Runner
 # ==============================================================================
@@ -1465,6 +1798,11 @@ def _post_single_reel_core(
 
     # Step 5: Set Schedule Date & Time (Calendar Navigation)
     step_5_set_schedule(driver, scheduled_dt_str)
+
+    # Step 5.5: Set Playlist (if specified)
+    playlist_name = item.get("playlist_name") or ""
+    if playlist_name:
+        step_set_playlist(driver, playlist_name)
 
     # Step 6: Submit Schedule
     step_6_submit_schedule(driver)
@@ -1624,6 +1962,7 @@ def main():
     parser.add_argument("--prefix", default="combined", help="Video prefix matching (default: combined)")
     parser.add_argument("--start-date", default=datetime.now().strftime("%Y-%m-%d"), help="Start date (YYYY-MM-DD)")
     parser.add_argument("--start-hour", type=int, default=18, help="Start hour 0-23 (default: 18)")
+    parser.add_argument("--playlist", default="", help="Playlist name to add the reel to")
     parser.add_argument("--target-url", default="", help="Target Meta Composer / Page URL")
     args = parser.parse_args()
 
@@ -1634,7 +1973,8 @@ def main():
         subfolders_str=args.subfolders,
         video_prefix=args.prefix,
         start_date=args.start_date,
-        start_hour=args.start_hour
+        start_hour=args.start_hour,
+        playlist_name=args.playlist
     )
     scan_res = scan_meta_autopost(scan_req)
     items = scan_res.get("items", [])

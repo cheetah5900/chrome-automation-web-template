@@ -143,6 +143,8 @@ def resolve_subfolder_by_prefix(base_dir: str, folder_id: str) -> str:
             if not os.path.isdir(entry_path):
                 continue
             m = re.match(r'^(\d+)', entry)
+            if not m:
+                m = re.search(r'(?:ep|episode|[-_]|\b)0*(\d+)\b', entry, re.IGNORECASE)
             if m and int(m.group(1)) == target_num:
                 candidates.append(entry)
         if candidates:
@@ -4389,6 +4391,7 @@ class MetaScanRequest(BaseModel):
     start_date: str = ""
     start_hour: int | str = 18
     folder_mode: str = "generic"
+    playlist_name: str = ""
 
 class MetaRunRequest(BaseModel):
     posts: list[dict[str, Any]]
@@ -4396,6 +4399,7 @@ class MetaRunRequest(BaseModel):
     job_id: str | None = None
     delay_min: float = 5.0
     delay_max: float = 15.0
+    playlist_name: str = ""
 
 def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", delay_min: float = 5.0, delay_max: float = 15.0):
     global global_meta_progress
@@ -4414,13 +4418,26 @@ def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", del
             log("[Meta Auto Post] Error: Chrome driver is not attached")
             return
 
-        # Determine composer URL - STRICTLY use configured target_url from preset/input, NO hardcoded fallback
+        # Determine composer URL - check configured target_url or auto-detect from active Meta tab
         composer_url = target_url.strip() if target_url else ""
         if not composer_url:
-            global_meta_progress["status"] = "error"
-            global_meta_progress["message"] = "กรุณาระบุ URL ของเพจ/Composer ใน Preset หรือช่อง URL ก่อนเริ่มทำงาน"
-            log("[Meta Auto Post Error] กรุณาระบุ URL ของเพจ/Composer ใน Preset หรือช่อง URL ก่อนเริ่มทำงาน")
-            return
+            curr_u = (bot.driver.current_url or "").strip()
+            if "facebook.com" in curr_u:
+                import urllib.parse
+                parsed = urllib.parse.urlparse(curr_u)
+                qs = urllib.parse.parse_qs(parsed.query)
+                asset_id = qs.get("asset_id", [""])[0]
+                if asset_id:
+                    composer_url = f"https://business.facebook.com/latest/reels_composer/?asset_id={asset_id}"
+                elif "reels_composer" in curr_u:
+                    composer_url = curr_u
+                else:
+                    composer_url = "https://business.facebook.com/latest/reels_composer/"
+            else:
+                global_meta_progress["status"] = "error"
+                global_meta_progress["message"] = "เบราว์เซอร์ไม่ได้เปิดหน้า Meta อยู่ กรุณาเปิดหน้าเพจ Meta Business Suite ก่อนเริ่มทำงาน"
+                log("[Meta Auto Post Error] เบราว์เซอร์ไม่ได้เปิดหน้า Meta อยู่ กรุณาเปิดหน้าเพจ Meta Business Suite ก่อนเริ่มทำงาน")
+                return
 
         from app.meta_autopost import run_meta_autopost_batch
 
@@ -4431,7 +4448,7 @@ def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", del
 
         res = run_meta_autopost_batch(
             posts=posts,
-            target_url=target_url,
+            target_url=composer_url,
             delay_min=delay_min,
             delay_max=delay_max,
             progress_callback=_on_progress
@@ -4458,6 +4475,12 @@ def run_meta_autopost(req: MetaRunRequest) -> dict[str, Any]:
     posts = req.posts
     if not posts:
         raise HTTPException(status_code=400, detail="ไม่มีรายการโพสต์ให้ดำเนินการ")
+
+    req_pl = (getattr(req, "playlist_name", "") or "").strip()
+    if req_pl:
+        for p in posts:
+            if not p.get("playlist_name"):
+                p["playlist_name"] = req_pl
 
     global_meta_progress = {
         "status": "running",
@@ -4741,6 +4764,7 @@ def scan_lakorn_autopost(req: MetaScanRequest) -> dict[str, Any]:
                 "affiliate_file": aff_filename,
                 "has_affiliate_url": has_aff,
                 "scheduled_datetime": scheduled_iso,
+                "playlist_name": (getattr(req, "playlist_name", "") or "").strip(),
                 "status": "ready" if (has_vid and has_cap and has_aff) else ("missing_affiliate" if not has_aff else "warning")
             })
 
@@ -4852,8 +4876,8 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
         base_day = (datetime.now() + timedelta(days=1)).date()
 
     prefix_clean = (req.video_prefix or "").strip().lower()
-    if not prefix_clean:
-        prefix_clean = "combined"
+    if prefix_clean in ("all", "none", "*", "any"):
+        prefix_clean = ""
 
     items: list[dict[str, Any]] = []
     video_exts = [".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"]
@@ -4861,28 +4885,54 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
     for folder_path in target_subfolders:
         folder_name = os.path.basename(folder_path)
 
-        # Find video file
+        # Find video file: check folder_path and common video subdirectories
         sub_files = []
         try:
             sub_files = os.listdir(folder_path)
         except Exception:
             sub_files = []
 
-        video_files = [f for f in sub_files if any(f.lower().endswith(ext) for ext in video_exts) and os.path.isfile(os.path.join(folder_path, f))]
-        video_files.sort(key=natural_sort_key)
-        
-        # Only select video starting with the configured prefix; skip folder if not found
-        if prefix_clean:
-            starts_prefix = [v for v in video_files if v.lower().startswith(prefix_clean)]
-            if not starts_prefix:
-                continue
-            selected_video = starts_prefix[0]
-        else:
-            if not video_files:
-                continue
-            selected_video = video_files[0]
+        video_search_dirs = [folder_path]
+        for v_sub in ["6 - Videos", "10 - Final", "Videos", "videos"]:
+            sub_cand = os.path.join(folder_path, v_sub)
+            if os.path.isdir(sub_cand):
+                video_search_dirs.append(sub_cand)
 
-        video_path = os.path.join(folder_path, selected_video)
+        video_path = ""
+        selected_video = ""
+        for v_dir in video_search_dirs:
+            try:
+                v_files = [f for f in os.listdir(v_dir) if any(f.lower().endswith(ext) for ext in video_exts) and os.path.isfile(os.path.join(v_dir, f))]
+                v_files.sort(key=natural_sort_key)
+            except Exception:
+                v_files = []
+
+            if not v_files:
+                continue
+
+            if prefix_clean:
+                starts = [v for v in v_files if v.lower().startswith(prefix_clean) or prefix_clean in v.lower()]
+                if starts:
+                    selected_video = starts[0]
+                    video_path = os.path.join(v_dir, selected_video)
+                    break
+            else:
+                selected_video = v_files[0]
+                video_path = os.path.join(v_dir, selected_video)
+                break
+
+        # Fallback if prefix_clean did not match any prefix, but video exists in folder
+        if not selected_video:
+            for v_dir in video_search_dirs:
+                try:
+                    v_files = [f for f in os.listdir(v_dir) if any(f.lower().endswith(ext) for ext in video_exts) and os.path.isfile(os.path.join(v_dir, f))]
+                    v_files.sort(key=natural_sort_key)
+                    if v_files:
+                        selected_video = v_files[0]
+                        video_path = os.path.join(v_dir, selected_video)
+                        break
+                except Exception:
+                    pass
 
         # Post once per day at target hour with a randomized minute (0-59)
         post_day = base_day + timedelta(days=len(items))
@@ -4890,24 +4940,47 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
         item_dt = datetime(post_day.year, post_day.month, post_day.day, target_hour, random_minute)
         scheduled_iso = item_dt.strftime("%Y-%m-%dT%H:%M")
 
-        # Find caption file (prioritizing caption.md / Caption.md)
+        # Find caption file (prioritizing caption.md / Caption.md in folder or 8 - Caption / 9 - Caption)
         caption_text = ""
         caption_filename = ""
         found_caption_file = None
 
-        # 1. Exact/case-insensitive match for caption.md
-        for f in sub_files:
-            if f.lower() == "caption.md" and os.path.isfile(os.path.join(folder_path, f)):
-                found_caption_file = os.path.join(folder_path, f)
-                caption_filename = f
+        caption_search_dirs = []
+        for c_sub in ["8 - Caption", "9 - Caption", "Caption", "caption"]:
+            sub_cand = os.path.join(folder_path, c_sub)
+            if os.path.isdir(sub_cand):
+                caption_search_dirs.append(sub_cand)
+        caption_search_dirs.append(folder_path)
+
+        for c_dir in caption_search_dirs:
+            try:
+                c_files = os.listdir(c_dir)
+            except Exception:
+                c_files = []
+
+            for f in c_files:
+                if f.lower() in ("caption.md", "captions.md") and os.path.isfile(os.path.join(c_dir, f)):
+                    found_caption_file = os.path.join(c_dir, f)
+                    caption_filename = f
+                    break
+            if found_caption_file:
                 break
 
-        # 2. Check other .md or .txt files if caption.md not directly present
-        if not found_caption_file:
-            for f in sorted(sub_files, key=natural_sort_key):
-                if any(f.lower().endswith(ext) for ext in [".md", ".txt"]) and os.path.isfile(os.path.join(folder_path, f)):
-                    found_caption_file = os.path.join(folder_path, f)
+            for f in sorted(c_files, key=natural_sort_key):
+                if any(f.lower().endswith(ext) for ext in [".md", ".txt"]) and f.lower() != "title.txt" and os.path.isfile(os.path.join(c_dir, f)):
+                    found_caption_file = os.path.join(c_dir, f)
                     caption_filename = f
+                    break
+            if found_caption_file:
+                break
+
+        # Fallback to title.txt only if no other caption file found
+        if not found_caption_file:
+            for c_dir in caption_search_dirs:
+                title_cand = os.path.join(c_dir, "title.txt")
+                if os.path.isfile(title_cand):
+                    found_caption_file = title_cand
+                    caption_filename = "title.txt"
                     break
 
         if found_caption_file:
@@ -4925,24 +4998,38 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
         # Find affiliate link file (prioritizing Affiliate Link.md)
         affiliate_url = ""
         affiliate_filename = ""
-        for f in sub_files:
-            if f.lower() in ("affiliate link.md", "affiliate_link.md", "affiliatelink.md", "affiliate.md", "affiliate link.txt") and os.path.isfile(os.path.join(folder_path, f)):
-                aff_file_path = os.path.join(folder_path, f)
-                affiliate_filename = f
-                for enc in ("utf-8", "utf-8-sig", "latin-1"):
-                    try:
-                        with open(aff_file_path, "r", encoding=enc) as af:
-                            for line in af:
-                                line_str = line.strip()
-                                if line_str.startswith("http://") or line_str.startswith("https://"):
-                                    affiliate_url = line_str
-                                    break
-                        if affiliate_url:
-                            break
-                    except Exception:
-                        continue
-                if affiliate_url:
-                    break
+        affiliate_search_dirs = [folder_path]
+        for a_sub in ["10 - Affiliate", "8 - Affiliate", "Affiliate", "affiliate"]:
+            sub_cand = os.path.join(folder_path, a_sub)
+            if os.path.isdir(sub_cand):
+                affiliate_search_dirs.append(sub_cand)
+
+        for a_dir in affiliate_search_dirs:
+            try:
+                a_files = os.listdir(a_dir)
+            except Exception:
+                a_files = []
+
+            for f in a_files:
+                if f.lower() in ("affiliate link.md", "affiliate_link.md", "affiliatelink.md", "affiliate.md", "affiliate link.txt") and os.path.isfile(os.path.join(a_dir, f)):
+                    aff_file_path = os.path.join(a_dir, f)
+                    affiliate_filename = f
+                    for enc in ("utf-8", "utf-8-sig", "latin-1"):
+                        try:
+                            with open(aff_file_path, "r", encoding=enc) as af:
+                                for line in af:
+                                    line_str = line.strip()
+                                    if line_str.startswith("http://") or line_str.startswith("https://"):
+                                        affiliate_url = line_str
+                                        break
+                            if affiliate_url:
+                                break
+                        except Exception:
+                            continue
+                    if affiliate_url:
+                        break
+            if affiliate_url:
+                break
 
         has_vid = bool(selected_video and os.path.isfile(video_path))
         has_cap = bool(caption_text)
@@ -4950,7 +5037,7 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
 
         items.append({
             "id": len(items) + 1,
-            "checked": has_aff,  # uncheck by default if missing affiliate link
+            "checked": bool(has_vid and has_cap),
             "subfolder_name": folder_name,
             "subfolder_path": folder_path,
             "video_path": video_path,
@@ -4963,7 +5050,8 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
             "affiliate_file": affiliate_filename,
             "has_affiliate_url": has_aff,
             "scheduled_datetime": scheduled_iso,
-            "status": "ready" if (has_vid and has_cap and has_aff) else ("missing_affiliate" if not has_aff else "warning")
+            "playlist_name": (getattr(req, "playlist_name", "") or "").strip(),
+            "status": "ready" if (has_vid and has_cap) else "warning"
         })
 
     missing_affiliate_count = sum(1 for it in items if not it["has_affiliate_url"])
@@ -5025,11 +5113,15 @@ class MetaStepClickShareRequest(BaseModel):
 class MetaStepSetScheduleRequest(BaseModel):
     scheduled_datetime: str = ""
 
+class MetaStepSetPlaylistRequest(BaseModel):
+    playlist_name: str = ""
+
 MetaStepOpenComposerRequest.model_rebuild()
 MetaStepUploadVideoRequest.model_rebuild()
 MetaStepInsertCaptionRequest.model_rebuild()
 MetaStepClickShareRequest.model_rebuild()
 MetaStepSetScheduleRequest.model_rebuild()
+MetaStepSetPlaylistRequest.model_rebuild()
 
 def _get_meta_driver():
     try:
@@ -5111,6 +5203,19 @@ def api_meta_step_set_schedule(req: MetaStepSetScheduleRequest) -> dict[str, Any
         log(f"[Meta Step 5 Error] {e}")
         return {"ok": False, "detail": str(e)}
 
+@app.post("/api/meta-autopost/step/set-playlist")
+def api_meta_step_set_playlist(req: MetaStepSetPlaylistRequest) -> dict[str, Any]:
+    driver = _get_meta_driver()
+    if not driver:
+        return {"ok": False, "detail": "เบราว์เซอร์ 9222 ยังไม่ได้เปิดใช้งาน"}
+    from app.meta_autopost import step_set_playlist
+    try:
+        ok = step_set_playlist(driver, (req.playlist_name or "").strip())
+        return {"ok": ok, "message": f"Step 5.5: ตั้งค่า Playlist '{(req.playlist_name or '').strip()}' เรียบร้อย"}
+    except Exception as e:
+        log(f"[Meta Step Playlist Error] {e}")
+        return {"ok": False, "detail": str(e)}
+
 @app.post("/api/meta-autopost/step/submit-schedule")
 def api_meta_step_submit_schedule() -> dict[str, Any]:
     driver = _get_meta_driver()
@@ -5189,6 +5294,22 @@ def api_meta_step_view_scheduled(req: MetaStepViewScheduledRequest) -> dict[str,
         return {"ok": True, "message": "Step 7: เปิดหน้ารายการ Scheduled Posts สำเร็จ"}
     except Exception as e:
         log(f"[Meta Step 7 Error] {e}")
+        return {"ok": False, "detail": str(e)}
+
+class MetaDeleteScheduledRequest(BaseModel):
+    index: int = 0
+
+@app.post("/api/meta-autopost/delete-scheduled")
+def api_meta_delete_scheduled(req: MetaDeleteScheduledRequest = MetaDeleteScheduledRequest()) -> dict[str, Any]:
+    driver = _get_meta_driver()
+    if not driver:
+        return {"ok": False, "detail": "เบราว์เซอร์ 9222 ยังไม่ได้เปิดใช้งาน กรุณาเปิด Chrome Debugger ก่อน"}
+    from app.meta_autopost import delete_scheduled_post
+    try:
+        res = delete_scheduled_post(driver, index=req.index)
+        return {"ok": True, "data": res, "message": res.get("message", "ลบวิดีโอที่ตั้งเวลาไว้สำเร็จ")}
+    except Exception as e:
+        log(f"[Meta Delete Scheduled Error] {e}")
         return {"ok": False, "detail": str(e)}
 
 @app.post("/api/meta-autopost/stop")

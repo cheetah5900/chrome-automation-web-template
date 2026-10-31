@@ -11,8 +11,8 @@ DB_PATH = BASE_DIR / os.environ.get("FLOW_AGENT_DB_NAME", "flow_agent.db")
 API_HOST = os.environ.get("API_HOST", "127.0.0.1")
 import sys
 def _detect_api_port() -> int:
-    if "API_PORT" in os.environ:
-        return int(os.environ["API_PORT"])
+    if "FLOW_AGENT_PORT" in os.environ:
+        return int(os.environ["FLOW_AGENT_PORT"])
     try:
         for idx, arg in enumerate(sys.argv):
             if arg == "--port" and idx + 1 < len(sys.argv):
@@ -21,6 +21,8 @@ def _detect_api_port() -> int:
                 return int(arg.split("=")[1])
     except Exception:
         pass
+    if "API_PORT" in os.environ:
+        return int(os.environ["API_PORT"])
     return 8100
 
 API_PORT = _detect_api_port()

@@ -6485,6 +6485,7 @@ async function saveMetaPreset() {
     main_folder: document.getElementById('cfg_meta_main_folder')?.value || '',
     subfolders: document.getElementById('cfg_meta_subfolders')?.value || '',
     video_prefix: document.getElementById('cfg_meta_video_prefix')?.value || 'combined',
+    playlist_name: document.getElementById('cfg_meta_playlist')?.value || '',
     start_date: document.getElementById('cfg_meta_start_date')?.value || '',
     start_hour: parseInt(document.getElementById('cfg_meta_start_hour')?.value, 10) || 18,
     delay_min: parseFloat(document.getElementById('cfg_meta_delay_min')?.value) || 5,
@@ -6576,6 +6577,7 @@ async function applyMetaPreset(presetNameOrEvent, presetObj) {
   if (document.getElementById('cfg_meta_main_folder')) document.getElementById('cfg_meta_main_folder').value = preset.main_folder || '';
   if (document.getElementById('cfg_meta_subfolders')) document.getElementById('cfg_meta_subfolders').value = preset.subfolders || '';
   if (document.getElementById('cfg_meta_video_prefix')) document.getElementById('cfg_meta_video_prefix').value = preset.video_prefix || 'combined';
+  if (document.getElementById('cfg_meta_playlist')) document.getElementById('cfg_meta_playlist').value = preset.playlist_name || '';
   if (document.getElementById('cfg_meta_start_date')) document.getElementById('cfg_meta_start_date').value = preset.start_date || '';
   if (document.getElementById('cfg_meta_start_hour')) {
     const h = preset.start_hour !== undefined ? preset.start_hour : (preset.start_time ? parseInt(preset.start_time.split(':')[0], 10) : 18);
@@ -6621,6 +6623,7 @@ async function scanMetaBatch() {
   }
   const subfoldersStr = document.getElementById('cfg_meta_subfolders')?.value.trim() || '';
   const videoPrefix = document.getElementById('cfg_meta_video_prefix')?.value.trim() || 'combined';
+  const playlistName = document.getElementById('cfg_meta_playlist')?.value.trim() || '';
   const startDate = document.getElementById('cfg_meta_start_date')?.value.trim() || '';
   const startHour = parseInt(document.getElementById('cfg_meta_start_hour')?.value, 10) || 18;
 
@@ -6632,7 +6635,7 @@ async function scanMetaBatch() {
     if (textSpan) textSpan.textContent = 'กำลังสแกน...';
   }
 
-  writeConsoleLine(`Meta Auto Post: เริ่มสแกนโฟลเดอร์ "${mainFolder}" (Prefix: "${videoPrefix}", เวลา: ${startHour}:xx สุ่มนาที, วันละ 1 โพสต์)...`, 'system', 'metaConsole');
+  writeConsoleLine(`Meta Auto Post: เริ่มสแกนโฟลเดอร์ "${mainFolder}" (Prefix: "${videoPrefix}", Playlist: "${playlistName || '-'}", เวลา: ${startHour}:xx สุ่มนาที, วันละ 1 โพสต์)...`, 'system', 'metaConsole');
 
   try {
     const res = await jsonFetch('/api/meta-autopost/scan', {
@@ -6642,6 +6645,7 @@ async function scanMetaBatch() {
         main_folder: mainFolder,
         subfolders_str: subfoldersStr,
         video_prefix: videoPrefix,
+        playlist_name: playlistName,
         start_date: startDate,
         start_hour: startHour
       })
@@ -6919,8 +6923,9 @@ async function runMetaAutoPost(btnElement) {
 
   const delayMin = parseFloat(document.getElementById('cfg_meta_delay_min')?.value) || 5;
   const delayMax = parseFloat(document.getElementById('cfg_meta_delay_max')?.value) || 15;
+  const playlistName = document.getElementById('cfg_meta_playlist')?.value.trim() || '';
 
-  writeConsoleLine(`🚀 เริ่มส่งคำสั่งรัน Meta Auto Post สำหรับ ${selectedPosts.length} รายการที่เลือก (URL: ${targetUrl}, Delay: ${delayMin}s-${delayMax}s)...`, 'system', 'metaConsole');
+  writeConsoleLine(`🚀 เริ่มส่งคำสั่งรัน Meta Auto Post สำหรับ ${selectedPosts.length} รายการที่เลือก (URL: ${targetUrl}, Delay: ${delayMin}s-${delayMax}s, Playlist: ${playlistName || '-'})...`, 'system', 'metaConsole');
 
   try {
     const res = await jsonFetch('/api/meta-autopost/run', {
@@ -6930,7 +6935,8 @@ async function runMetaAutoPost(btnElement) {
         posts: selectedPosts,
         target_url: targetUrl,
         delay_min: delayMin,
-        delay_max: delayMax
+        delay_max: delayMax,
+        playlist_name: playlistName
       })
     });
 
@@ -7294,6 +7300,12 @@ function initMetaAutoPostListeners() {
   const step7Btn = document.getElementById('btnMetaStep7');
   if (step7Btn) step7Btn.addEventListener('click', (e) => runMetaStep7(e.currentTarget));
 
+  // Scheduled Posts Management Listener
+  const deleteTopScheduledBtn = document.getElementById('btnMetaDeleteTopScheduled');
+  if (deleteTopScheduledBtn) {
+    deleteTopScheduledBtn.addEventListener('click', (e) => executeMetaDeleteScheduled(0, e.currentTarget));
+  }
+
   // Date Input Debugger Listeners (Calendar Mode)
   const debugStep1Btn = document.getElementById('btnMetaDebugStep1');
   if (debugStep1Btn) debugStep1Btn.addEventListener('click', (e) => executeMetaDateDebugStep('open_calendar', e.currentTarget));
@@ -7316,6 +7328,45 @@ function initMetaAutoPostListeners() {
       const consoleBox = document.getElementById('metaConsole');
       if (consoleBox) consoleBox.innerHTML = '<div class="console-line system">Console cleared.</div>';
     });
+  }
+}
+
+async function executeMetaDeleteScheduled(index = 0, btn = null) {
+  const result = await Swal.fire({
+    title: 'ยืนยันการลบวิดีโอ?',
+    text: 'ระบบจะตรวจสอบแท็บ Scheduled และทำการลบวิดีโอบนสุดออกจากระบบ Meta อย่างถาวร',
+    icon: 'warning',
+    showCancelButton: true,
+    confirmButtonColor: '#ef4444',
+    cancelButtonColor: '#4b5563',
+    confirmButtonText: 'ใช่, ลบเลย',
+    cancelButtonText: 'ยกเลิก'
+  });
+
+  if (!result.isConfirmed) return;
+
+  writeConsoleLine(`[Meta Delete] ⏳ กำลังตรวจสอบแท็บ Scheduled และเริ่มกระบวนการลบ...`, 'system', 'metaConsole');
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await jsonFetch('/api/meta-autopost/delete-scheduled', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: index })
+    });
+
+    if (res.ok) {
+      writeConsoleLine(`[Meta Delete] ✅ ${res.message || 'ลบวิดีโอสำเร็จเรียบร้อย'}`, 'success', 'metaConsole');
+      Swal.fire('สำเร็จ!', res.message || 'ลบวิดีโอบนสุดในหน้า Scheduled สำเร็จ', 'success');
+    } else {
+      writeConsoleLine(`[Meta Delete] ❌ เกิดข้อผิดพลาด: ${res.detail || 'ไม่สามารถลบได้'}`, 'error', 'metaConsole');
+      Swal.fire('เกิดข้อผิดพลาด', res.detail || 'ไม่สามารถลบวิดีโอได้', 'error');
+    }
+  } catch (err) {
+    writeConsoleLine(`[Meta Delete] ❌ ข้อผิดพลาดเครือข่าย: ${err.message}`, 'error', 'metaConsole');
+    Swal.fire('ข้อผิดพลาด', err.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 

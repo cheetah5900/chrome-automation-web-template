@@ -672,6 +672,143 @@ def get_video_file(story: int, ep: str, filename: str):
     return JSONResponse(status_code=404, content={"error": "Video not found"})
 
 
+def get_all_bgm_dirs() -> List[str]:
+    """Scans and returns all possible BGM and Soundtrack directories."""
+    dirs = []
+    # 1. Channel 2 Soundtrack
+    p2 = os.path.expanduser("~/Library/CloudStorage/GoogleDrive-cheetah6541@gmail.com/My Drive/Knowledge Vault/Project/AI shorts/Channels/2 - ผักกาดการละคร - ละครไทย/Soundtrack")
+    if os.path.isdir(p2):
+        dirs.append(p2)
+    # 2. Channel 3 Stickman Soundtrack / Music
+    p3 = os.path.expanduser("~/Library/CloudStorage/GoogleDrive-cheetah6541@gmail.com/My Drive/Knowledge Vault/Project/AI shorts/Channels/3 - Stickman/Soundtrack")
+    if os.path.isdir(p3):
+        dirs.append(p3)
+    p3_music = os.path.expanduser("~/Library/CloudStorage/GoogleDrive-cheetah6541@gmail.com/My Drive/Knowledge Vault/Project/AI shorts/Channels/3 - Stickman/7 - Music")
+    if os.path.isdir(p3_music):
+        dirs.append(p3_music)
+    # 3. CHANNEL_ROOT Soundtrack
+    p_cur = os.path.join(CHANNEL_ROOT, "Soundtrack")
+    if os.path.isdir(p_cur) and p_cur not in dirs:
+        dirs.append(p_cur)
+    # 4. Repo soundtrack/bgm
+    for sub in ["Soundtrack", "soundtrack", "bgm", "BGM"]:
+        p_repo = os.path.join(REPO_ROOT, sub)
+        if os.path.isdir(p_repo) and p_repo not in dirs:
+            dirs.append(p_repo)
+    return dirs
+
+
+@app.get("/api/bgm-list")
+def list_bgm_files():
+    """Returns list of available background music files."""
+    dirs = get_all_bgm_dirs()
+    files = []
+    seen = set()
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.startswith("."):
+                continue
+            ext = os.path.splitext(f)[1].lower()
+            if ext in [".wav", ".mp3", ".m4a", ".aac", ".ogg"]:
+                if f not in seen:
+                    seen.add(f)
+                    full_p = os.path.join(d, f)
+                    try:
+                        sz_mb = round(os.path.getsize(full_p) / (1024 * 1024), 2)
+                    except Exception:
+                        sz_mb = 0.0
+                    name_clean = os.path.splitext(f)[0]
+                    files.append({
+                        "name": name_clean,
+                        "filename": f,
+                        "url": f"/api/bgm/{f}",
+                        "size_mb": sz_mb
+                    })
+    return {"bgm_files": files}
+
+
+@app.get("/api/bgm/{filename}")
+def get_bgm_file(filename: str):
+    """Serve background music audio file."""
+    safe_file = os.path.basename(filename)
+    dirs = get_all_bgm_dirs()
+    for d in dirs:
+        p = os.path.join(d, safe_file)
+        if os.path.isfile(p):
+            ext = os.path.splitext(safe_file)[1].lower()
+            media_type = "audio/wav" if ext == ".wav" else ("audio/mp4" if ext == ".m4a" else "audio/mpeg")
+            return FileResponse(p, media_type=media_type)
+    return JSONResponse(status_code=404, content={"error": "BGM file not found"})
+
+
+@app.post("/api/video/mix-bgm")
+async def mix_bgm_endpoint(request: Request):
+    """Mixes selected BGM audio with the video file via FFmpeg."""
+    try:
+        import subprocess
+        body = await request.json()
+        story = body.get("story")
+        ep = body.get("ep")
+        filename = body.get("filename")
+        bgm_filename = body.get("bgm_filename")
+        bgm_start_s = float(body.get("bgm_start_s", 0.0))
+        video_vol = float(body.get("video_vol", 1.0))
+        bgm_vol = float(body.get("bgm_vol", 0.3))
+
+        if not filename or not bgm_filename:
+            return JSONResponse(status_code=400, content={"error": "Missing filename or bgm_filename"})
+
+        # Locate video
+        video_path = os.path.join(CHANNEL_ROOT, str(story), "7 - Videos", ep, os.path.basename(filename))
+        if not os.path.isfile(video_path):
+            return JSONResponse(status_code=404, content={"error": "Video file not found"})
+
+        # Locate BGM
+        bgm_path = None
+        for d in get_all_bgm_dirs():
+            cand = os.path.join(d, os.path.basename(bgm_filename))
+            if os.path.isfile(cand):
+                bgm_path = cand
+                break
+        if not bgm_path:
+            return JSONResponse(status_code=404, content={"error": "BGM file not found"})
+
+        # Output path
+        name_no_ext, ext = os.path.splitext(filename)
+        out_filename = f"{name_no_ext}_with_bgm{ext}"
+        out_path = os.path.join(CHANNEL_ROOT, str(story), "7 - Videos", ep, out_filename)
+
+        # Run FFmpeg mix
+        cmd = [
+            "/opt/homebrew/bin/ffmpeg", "-y",
+            "-i", video_path,
+            "-ss", str(bgm_start_s),
+            "-i", bgm_path,
+            "-filter_complex",
+            f"[0:a]volume={video_vol:.2f}[a0];[1:a]volume={bgm_vol:.2f}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+            "-map", "0:v",
+            "-map", "[aout]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
+            out_path
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            logger.error("FFmpeg mix error: %s", proc.stderr)
+            return JSONResponse(status_code=500, content={"error": "FFmpeg mixing failed", "details": proc.stderr[:300]})
+
+        return {
+            "success": True,
+            "out_filename": out_filename,
+            "out_url": f"/api/video/{story}/{ep}/{out_filename}"
+        }
+    except Exception as e:
+        logger.error("Error mixing BGM: %s", e)
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
 @app.get("/", response_class=HTMLResponse)
 def index_dashboard():
     """Render high-fidelity real-time Google Flow-style tile dashboard."""
@@ -1147,6 +1284,72 @@ def index_dashboard():
               -
             </p>
           </div>
+
+          <!-- BGM & Audio Mixer Section -->
+          <div id="modalBgmSection" class="hidden p-3.5 bg-slate-950/90 rounded-2xl border border-indigo-500/30 space-y-2.5 shadow-inner">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
+                <span class="text-sm">🎵</span> ตัวปรับเสียง & เพลง BGM
+              </span>
+              <span id="bgmStatusTag" class="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded font-mono">ปิดอยู่</span>
+            </div>
+
+            <!-- BGM Selector -->
+            <div>
+              <div class="flex items-center justify-between text-[11px] mb-1">
+                <span class="font-semibold text-slate-300">เลือกเพลง Background Music:</span>
+                <button type="button" onclick="previewBgmOnly()" class="text-[10px] text-indigo-400 hover:text-indigo-200 font-bold transition flex items-center gap-1 cursor-pointer">
+                  <span id="previewBgmIcon">▶</span> ลองฟัง BGM
+                </button>
+              </div>
+              <select id="bgmSelect" onchange="onBgmSelectChange()" class="w-full bg-slate-900 text-xs text-white rounded-lg px-2.5 py-1.5 border border-slate-700 outline-none focus:border-indigo-500 transition cursor-pointer">
+                <option value="">-- ไม่ใส่ BGM (ปิดเสียง BGM) --</option>
+              </select>
+            </div>
+
+            <!-- Cut Start / Start Offset -->
+            <div class="space-y-1">
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="font-semibold text-slate-300">✂️ ตัดจุดเริ่มต้นของ BGM:</span>
+                <span id="bgmStartDisplay" class="font-mono text-amber-300 font-bold text-xs">0.0 วินาที</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <input type="range" id="bgmStartSlider" min="0" max="60" step="0.5" value="0" oninput="onBgmStartChange(this.value)" class="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-amber-400">
+                <div class="flex items-center gap-1 text-[11px]">
+                  <input type="number" id="bgmStartInput" min="0" max="300" step="0.5" value="0" onchange="onBgmStartChange(this.value)" class="w-14 bg-slate-900 text-xs text-center font-mono text-amber-300 rounded border border-slate-700 py-0.5 outline-none">
+                  <span class="text-slate-400 text-[10px]">วิ</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Volume Sliders: Main Video & BGM -->
+            <div class="grid grid-cols-2 gap-2.5 pt-1.5 border-t border-slate-800/80">
+              <!-- Video Volume -->
+              <div class="space-y-1">
+                <div class="flex items-center justify-between text-[10px]">
+                  <span class="text-slate-300 font-semibold">🔊 เสียงวิดีโอหลัก:</span>
+                  <span id="videoVolDisplay" class="font-mono text-emerald-400 font-bold">100%</span>
+                </div>
+                <input type="range" id="videoVolSlider" min="0" max="150" step="5" value="100" oninput="onVideoVolChange(this.value)" class="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-500">
+              </div>
+
+              <!-- BGM Volume -->
+              <div class="space-y-1">
+                <div class="flex items-center justify-between text-[10px]">
+                  <span class="text-slate-300 font-semibold">🎶 เสียงเพลง BGM:</span>
+                  <span id="bgmVolDisplay" class="font-mono text-indigo-400 font-bold">30%</span>
+                </div>
+                <input type="range" id="bgmVolSlider" min="0" max="100" step="5" value="30" oninput="onBgmVolChange(this.value)" class="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500">
+              </div>
+            </div>
+
+            <!-- Mix/Export Button -->
+            <div class="pt-1 flex justify-end">
+              <button type="button" id="mixBgmBtn" onclick="mixBgmToVideo()" class="text-[11px] px-2.5 py-1 bg-indigo-600/80 hover:bg-indigo-600 text-white rounded-lg font-medium transition flex items-center gap-1 shadow cursor-pointer">
+                <span>⚡</span> มิกซ์ BGM ลงวิดีโอ (FFmpeg)
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="pt-3 border-t border-slate-800 flex flex-wrap justify-between items-center gap-2 text-xs text-slate-400">
@@ -1163,6 +1366,8 @@ def index_dashboard():
       </div>
     </div>
   </div>
+
+  <audio id="modalBgmAudio" preload="auto" class="hidden"></audio>
 
   <script>
     // Read saved view mode and filter from localStorage
@@ -2310,15 +2515,22 @@ def index_dashboard():
       const dLink = document.getElementById('modalDownloadLink');
       const sizeEl = document.getElementById('modalFileSize');
 
+      const bgmSection = document.getElementById('modalBgmSection');
       if (!isImg && s.has_video) {
-        mediaArea.innerHTML = `<video src="${s.video_url}" controls autoplay class="max-h-[80vh] w-auto max-w-full rounded-2xl shadow-2xl"></video>`;
+        mediaArea.innerHTML = `<video id="modalVideoPlayer" src="${s.video_url}" controls autoplay playsinline class="max-h-[80vh] w-auto max-w-full rounded-2xl shadow-2xl"></video>`;
         dLink.href = s.video_url;
         sizeEl.innerText = `ขนาดวิดีโอ: ${s.video_size_mb} MB`;
+        if (bgmSection) bgmSection.classList.remove('hidden');
+        setupVideoBgmSync();
       } else if (s.has_image) {
+        if (bgmSection) bgmSection.classList.add('hidden');
+        stopBgm();
         mediaArea.innerHTML = `<img src="${s.image_url}" class="max-h-[80vh] w-auto max-w-full object-contain rounded-2xl shadow-2xl">`;
         dLink.href = s.image_url;
         sizeEl.innerText = `ขนาดรูป: ${s.image_size_kb} KB`;
       } else {
+        if (bgmSection) bgmSection.classList.add('hidden');
+        stopBgm();
         mediaArea.innerHTML = `<div class="text-slate-500 font-mono text-xs">ยังไม่มีไฟล์สื่อสำหรับฉากนี้</div>`;
         dLink.href = '#';
         sizeEl.innerText = 'ขนาด: -';
@@ -2327,12 +2539,240 @@ def index_dashboard():
       modal.classList.remove('hidden');
     }
 
+    function stopBgm() {
+      const bgmAudio = document.getElementById('modalBgmAudio');
+      if (bgmAudio) {
+        bgmAudio.pause();
+      }
+      const icon = document.getElementById('previewBgmIcon');
+      if (icon) icon.innerText = '▶';
+    }
+
     function closeModal(e) {
       const modal = document.getElementById('mediaModal');
       const mediaArea = document.getElementById('modalMediaArea');
+      stopBgm();
+      const bgmAudio = document.getElementById('modalBgmAudio');
+      if (bgmAudio) bgmAudio.removeAttribute('src');
       mediaArea.innerHTML = '';
       currentModalSceneNum = null;
       modal.classList.add('hidden');
+    }
+
+    // ==========================================
+    // BGM & Audio Mixer State & Logic
+    // ==========================================
+    let bgmList = [];
+    let selectedBgm = localStorage.getItem('flow_selected_bgm') || '';
+    let bgmStartTime = parseFloat(localStorage.getItem('flow_bgm_start_time') || '0');
+    let videoVolume = parseFloat(localStorage.getItem('flow_video_volume') || '100');
+    let bgmVolume = parseFloat(localStorage.getItem('flow_bgm_volume') || '30');
+
+    function initBgmUI() {
+      const startSlider = document.getElementById('bgmStartSlider');
+      const startInput = document.getElementById('bgmStartInput');
+      const startDisplay = document.getElementById('bgmStartDisplay');
+      const vidSlider = document.getElementById('videoVolSlider');
+      const vidDisplay = document.getElementById('videoVolDisplay');
+      const bgmSlider = document.getElementById('bgmVolSlider');
+      const bgmDisplay = document.getElementById('bgmVolDisplay');
+      const statusTag = document.getElementById('bgmStatusTag');
+
+      if (startSlider) startSlider.value = bgmStartTime;
+      if (startInput) startInput.value = bgmStartTime;
+      if (startDisplay) startDisplay.innerText = `${bgmStartTime.toFixed(1)} วินาที`;
+      if (vidSlider) vidSlider.value = videoVolume;
+      if (vidDisplay) vidDisplay.innerText = `${videoVolume}%`;
+      if (bgmSlider) bgmSlider.value = bgmVolume;
+      if (bgmDisplay) bgmDisplay.innerText = `${bgmVolume}%`;
+      if (statusTag) {
+        statusTag.innerText = selectedBgm ? 'เปิดอยู่' : 'ปิดอยู่';
+        statusTag.className = selectedBgm ? 'text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-700/50 px-2 py-0.5 rounded font-mono' : 'text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded font-mono';
+      }
+    }
+
+    async function loadBgmList() {
+      try {
+        const res = await fetch('/api/bgm-list');
+        const data = await res.json();
+        bgmList = data.bgm_files || [];
+        populateBgmDropdown();
+      } catch (err) {
+        console.error('Error loading BGM list:', err);
+      }
+    }
+
+    function populateBgmDropdown() {
+      const sel = document.getElementById('bgmSelect');
+      if (!sel) return;
+      sel.innerHTML = '<option value="">-- ไม่ใส่ BGM (ปิดเสียง BGM) --</option>';
+      bgmList.forEach(b => {
+        const opt = document.createElement('option');
+        opt.value = b.filename;
+        opt.textContent = `${b.name} (${b.size_mb} MB)`;
+        if (b.filename === selectedBgm) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      initBgmUI();
+    }
+
+    function onBgmSelectChange() {
+      const sel = document.getElementById('bgmSelect');
+      selectedBgm = sel.value;
+      localStorage.setItem('flow_selected_bgm', selectedBgm);
+      initBgmUI();
+      setupVideoBgmSync();
+    }
+
+    function onBgmStartChange(val) {
+      bgmStartTime = Math.max(0, parseFloat(val) || 0);
+      localStorage.setItem('flow_bgm_start_time', bgmStartTime);
+      const startDisplay = document.getElementById('bgmStartDisplay');
+      const startSlider = document.getElementById('bgmStartSlider');
+      const startInput = document.getElementById('bgmStartInput');
+      if (startDisplay) startDisplay.innerText = `${bgmStartTime.toFixed(1)} วินาที`;
+      if (startSlider) startSlider.value = bgmStartTime;
+      if (startInput) startInput.value = bgmStartTime;
+
+      const bgmAudio = document.getElementById('modalBgmAudio');
+      const video = document.getElementById('modalVideoPlayer');
+      if (bgmAudio) {
+        if (video && !video.paused) {
+          bgmAudio.currentTime = bgmStartTime + video.currentTime;
+        } else {
+          bgmAudio.currentTime = bgmStartTime;
+        }
+      }
+    }
+
+    function onVideoVolChange(val) {
+      videoVolume = parseFloat(val) || 0;
+      localStorage.setItem('flow_video_volume', videoVolume);
+      const vidDisplay = document.getElementById('videoVolDisplay');
+      if (vidDisplay) vidDisplay.innerText = `${videoVolume}%`;
+      const video = document.getElementById('modalVideoPlayer');
+      if (video) {
+        video.volume = Math.min(1.0, videoVolume / 100);
+      }
+    }
+
+    function onBgmVolChange(val) {
+      bgmVolume = parseFloat(val) || 0;
+      localStorage.setItem('flow_bgm_volume', bgmVolume);
+      const bgmDisplay = document.getElementById('bgmVolDisplay');
+      if (bgmDisplay) bgmDisplay.innerText = `${bgmVolume}%`;
+      const bgmAudio = document.getElementById('modalBgmAudio');
+      if (bgmAudio) {
+        bgmAudio.volume = Math.min(1.0, bgmVolume / 100);
+      }
+    }
+
+    function previewBgmOnly() {
+      const bgmAudio = document.getElementById('modalBgmAudio');
+      const icon = document.getElementById('previewBgmIcon');
+      if (!selectedBgm) {
+        alert('กรุณาเลือกเพลง BGM ในรายการก่อน');
+        return;
+      }
+      if (!bgmAudio) return;
+      if (bgmAudio.paused) {
+        bgmAudio.src = `/api/bgm/${encodeURIComponent(selectedBgm)}`;
+        bgmAudio.currentTime = bgmStartTime;
+        bgmAudio.volume = Math.min(1.0, bgmVolume / 100);
+        bgmAudio.play().then(() => {
+          if (icon) icon.innerText = '⏸';
+        }).catch(e => console.error(e));
+      } else {
+        bgmAudio.pause();
+        if (icon) icon.innerText = '▶';
+      }
+    }
+
+    function setupVideoBgmSync() {
+      const video = document.getElementById('modalVideoPlayer');
+      const bgmAudio = document.getElementById('modalBgmAudio');
+      if (!video || !bgmAudio) return;
+
+      // Apply initial volumes
+      video.volume = Math.min(1.0, videoVolume / 100);
+
+      if (selectedBgm) {
+        bgmAudio.src = `/api/bgm/${encodeURIComponent(selectedBgm)}`;
+        bgmAudio.volume = Math.min(1.0, bgmVolume / 100);
+        bgmAudio.currentTime = bgmStartTime + (video.currentTime || 0);
+      } else {
+        bgmAudio.pause();
+        bgmAudio.removeAttribute('src');
+      }
+
+      // Synchronize events
+      video.onplay = () => {
+        if (selectedBgm) {
+          bgmAudio.currentTime = bgmStartTime + video.currentTime;
+          bgmAudio.volume = Math.min(1.0, bgmVolume / 100);
+          bgmAudio.play().catch(e => console.log('BGM sync play:', e));
+        }
+      };
+
+      video.onpause = () => {
+        bgmAudio.pause();
+      };
+
+      video.onseeking = () => {
+        if (selectedBgm) {
+          bgmAudio.currentTime = bgmStartTime + video.currentTime;
+        }
+      };
+
+      video.onended = () => {
+        bgmAudio.pause();
+      };
+    }
+
+    async function mixBgmToVideo() {
+      if (!currentModalSceneNum) return alert('ไม่พบข้อมูลฉาก');
+      if (!selectedBgm) return alert('กรุณาเลือกเพลง BGM ก่อนกดมิกซ์');
+      
+      const s = cachedScenes.find(sc => sc.scene_num === currentModalSceneNum);
+      if (!s || !s.video_filename) return alert('ไม่พบไฟล์วิดีโอ');
+
+      const btn = document.getElementById('mixBgmBtn');
+      const oldHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span>⏳</span> กำลังมิกซ์เสียง FFmpeg...';
+
+      try {
+        const res = await fetch('/api/video/mix-bgm', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            story: activeStory,
+            ep: activeEp,
+            filename: s.video_filename,
+            bgm_filename: selectedBgm,
+            bgm_start_s: bgmStartTime,
+            video_vol: videoVolume / 100,
+            bgm_vol: bgmVolume / 100
+          })
+        });
+        const data = await res.json();
+        if (data.success) {
+          alert(`✅ มิกซ์เสียงสำเร็จ!\nสร้างไฟล์: ${data.out_filename}`);
+          // Switch video player to the mixed version
+          const video = document.getElementById('modalVideoPlayer');
+          if (video) {
+            video.src = data.out_url;
+            video.play();
+          }
+        } else {
+          alert(`❌ เกิดข้อผิดพลาด: ${data.error || 'มิกซ์ไม่สำเร็จ'}`);
+        }
+      } catch (err) {
+        alert(`❌ ไม่สามารถเชื่อมต่อ API: ${err}`);
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = oldHtml;
+      }
     }
 
     function renderLogs(logs) {
@@ -2357,6 +2797,7 @@ def index_dashboard():
 
     // Auto-refresh every 2 seconds
     fetchStatus();
+    loadBgmList();
     setInterval(fetchStatus, 2000);
   </script>
 </body>

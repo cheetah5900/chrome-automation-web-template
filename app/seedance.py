@@ -1088,11 +1088,12 @@ def set_seedance_aspect_ratio(driver, ratio_target: str = "9:16") -> bool:
     log(f"[Seedance] กำลังตั้งค่าอัตราส่วนภาพเป็น '{target}'...")
 
     from selenium.webdriver.common.by import By
-    ratio_btns = [b for b in driver.find_elements(By.CSS_SELECTOR, ".toolbar-settings-content-XnYpIP button") if ("16:9" in b.text or "9:16" in b.text or "1:1" in b.text or "4:3" in b.text) and b.size["width"] > 0]
+    ratio_btns = [b for b in driver.find_elements(By.CSS_SELECTOR, ".toolbar-settings-content-XnYpIP button, [class*='toolbar-settings'] button, button") if ("16:9" in (b.get_attribute("innerText") or b.text or "") or "9:16" in (b.get_attribute("innerText") or b.text or "") or "1:1" in (b.get_attribute("innerText") or b.text or "") or "4:3" in (b.get_attribute("innerText") or b.text or "")) and (b.size.get("width", 0) > 0 or b.is_displayed())]
     if not ratio_btns:
         raise RuntimeError("ไม่พบปุ่มเลือกอัตราส่วน (Aspect Ratio Button)")
     btn = ratio_btns[0]
-    if target in btn.text:
+    btn_text = (btn.get_attribute("innerText") or btn.text or "").strip()
+    if target in btn_text:
         log(f"[Seedance] ✅ อัตราส่วนภาพตั้งเป็น '{target}' อยู่แล้ว")
         return True
 
@@ -1130,12 +1131,13 @@ def set_seedance_duration(driver, duration_seconds: int = 15) -> bool:
     log(f"[Seedance] กำลังตั้งค่าระยะเวลาวิดีโอเป็น {target_sec}s...")
 
     from selenium.webdriver.common.by import By
-    dur_btns = [b for b in driver.find_elements(By.CSS_SELECTOR, ".toolbar-settings-content-XnYpIP button, button") if "s" in b.text and any(c.isdigit() for c in b.text) and b.size["width"] > 0]
+    dur_btns = [b for b in driver.find_elements(By.CSS_SELECTOR, ".toolbar-settings-content-XnYpIP button, [class*='toolbar-settings'] button, button") if "s" in (b.get_attribute("innerText") or b.text or "") and any(c.isdigit() for c in (b.get_attribute("innerText") or b.text or "")) and (b.size.get("width", 0) > 0 or b.is_displayed())]
     if not dur_btns:
         raise RuntimeError("ไม่พบปุ่มเลือกระยะเวลา (Duration Button)")
     btn = dur_btns[0]
-    if f"{target_sec}s" in btn.text or (btn.text.strip() == target_sec):
-        log(f"[Seedance] ✅ ระยะเวลาตั้งเป็น '{btn.text}' อยู่แล้ว")
+    btn_text = (btn.get_attribute("innerText") or btn.text or "").strip()
+    if f"{target_sec}s" in btn_text or (btn_text == target_sec):
+        log(f"[Seedance] ✅ ระยะเวลาตั้งเป็น '{btn_text}' อยู่แล้ว")
         return True
 
     # Open popover
@@ -1157,6 +1159,11 @@ def set_seedance_duration(driver, duration_seconds: int = 15) -> bool:
     time.sleep(0.2)
     # Click same button again to fold the popover down cleanly
     driver.execute_script("arguments[0].click();", btn)
+    if not clicked:
+        raise RuntimeError(f"ไม่พบตัวเลือกระยะเวลา '{target_sec}s' ใน Popover")
+    log(f"[Seedance] ✅ เลือกระยะเวลาสำเร็จ: {target_sec}s")
+    time.sleep(0.4)
+    return True
 def resolve_and_prepare_seedance_prompt(prompt_text: str, search_dirs: list[str]) -> tuple[str, list[str]]:
     """
     Parses standard reference headers from prompt_text:

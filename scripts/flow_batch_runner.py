@@ -72,6 +72,24 @@ from flow_video_generator import (
     make_unique_asset_filename
 )
 
+def check_video_has_audio(video_path: str) -> bool:
+    """Verifies that the video file contains at least one valid audio stream using ffprobe."""
+    if not os.path.exists(video_path) or os.path.getsize(video_path) < 100000:
+        return False
+    try:
+        import subprocess
+        cmd = ["ffprobe", "-v", "error", "-show_streams", "-of", "json", video_path]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            for s in data.get("streams", []):
+                if s.get("codec_type") == "audio":
+                    return True
+            return False
+    except Exception:
+        pass
+    return True
+
 def parse_range(range_str: str) -> list[int]:
     """Parses range strings like '1-5', '1,2,5', 'EP01,EP02' into sorted list of scene integers."""
     result = set()
@@ -192,9 +210,17 @@ def run_bulk_video_pipeline(
         out_mp4 = sc.get("output_path", "")
         sc_num = sc.get("scene_num", 0)
         if not force and out_mp4 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 500000:
-            log(f"  ✅ [Already Exists] Scene {sc_num:02d} verified on disk: {os.path.basename(out_mp4)}")
-            completed_sc_nums.add(sc_num)
-            results.append({"scene": sc_num, "status": "SUCCESS", "output": out_mp4, "size": os.path.getsize(out_mp4)})
+            if not check_video_has_audio(out_mp4):
+                log(f"  ⚠️ [Audio Missing] Scene {sc_num:02d} exists on disk but has NO audio stream! Scheduling for re-generation...")
+                try:
+                    os.remove(out_mp4)
+                except Exception:
+                    pass
+                pending_scenes.append(sc)
+            else:
+                log(f"  ✅ [Already Exists] Scene {sc_num:02d} verified on disk: {os.path.basename(out_mp4)} (Audio OK)")
+                completed_sc_nums.add(sc_num)
+                results.append({"scene": sc_num, "status": "SUCCESS", "output": out_mp4, "size": os.path.getsize(out_mp4)})
         else:
             pending_scenes.append(sc)
 
@@ -269,9 +295,16 @@ def run_bulk_video_pipeline(
                 try:
                     video_url = retrieve_signed_video_url(api_base, media_id, prompt=sc_prompt)
                     size_bytes = download_video(video_url, out_path)
-                    results.append({"scene": sc_num, "status": "SUCCESS", "output": out_path, "size": size_bytes})
-                    completed_sc_nums.add(sc_num)
-                    log(f"  ✅ [Bulk Video OK] Scene {sc_num:02d} saved: {os.path.basename(out_path)} ({size_bytes / (1024*1024):.2f} MB)")
+                    if not check_video_has_audio(out_path):
+                        log(f"  ❌ [Audio Missing] Scene {sc_num:02d} downloaded but has NO audio stream! Removing to trigger re-generation...")
+                        try:
+                            os.remove(out_path)
+                        except Exception:
+                            pass
+                    else:
+                        results.append({"scene": sc_num, "status": "SUCCESS", "output": out_path, "size": size_bytes})
+                        completed_sc_nums.add(sc_num)
+                        log(f"  ✅ [Bulk Video OK] Scene {sc_num:02d} saved: {os.path.basename(out_path)} ({size_bytes / (1024*1024):.2f} MB, Audio OK)")
                 except Exception as dl_err:
                     log(f"  ⚠️ Error downloading Scene {sc_num:02d}: {dl_err}")
         except Exception as b_err:
@@ -286,10 +319,16 @@ def run_bulk_video_pipeline(
     for m_item in missed_items:
         m_out = m_item["output_path"]
         m_sc = m_item["scene_num"]
-        if not force and os.path.exists(m_out) and os.path.getsize(m_out) > 500000:
+        if not force and os.path.exists(m_out) and os.path.getsize(m_out) > 500000 and check_video_has_audio(m_out):
             completed_sc_nums.add(m_sc)
             results.append({"scene": m_sc, "status": "SUCCESS", "output": m_out, "size": os.path.getsize(m_out)})
         else:
+            if os.path.exists(m_out) and not check_video_has_audio(m_out):
+                log(f"  ⚠️ [Audio Missing] Removing silent file before retry: {os.path.basename(m_out)}")
+                try:
+                    os.remove(m_out)
+                except Exception:
+                    pass
             real_missed.append(m_item)
 
     if real_missed and auto_retry_filters:
@@ -355,9 +394,12 @@ def run_bulk_video_pipeline(
                     try:
                         video_url = retrieve_signed_video_url(api_base, media_id, prompt=sc_prompt)
                         size_bytes = download_video(video_url, out_path)
-                        results.append({"scene": sc_num, "status": "SUCCESS", "output": out_path, "size": size_bytes})
-                        completed_sc_nums.add(sc_num)
-                        log(f"  ✅ [Retry Video OK] Scene {sc_num:02d} saved: {os.path.basename(out_path)} ({size_bytes / (1024*1024):.2f} MB)")
+                        if not check_video_has_audio(out_path):
+                            log(f"  ❌ [Retry Audio Missing] Scene {sc_num:02d} downloaded but has NO audio stream!")
+                        else:
+                            results.append({"scene": sc_num, "status": "SUCCESS", "output": out_path, "size": size_bytes})
+                            completed_sc_nums.add(sc_num)
+                            log(f"  ✅ [Retry Video OK] Scene {sc_num:02d} saved: {os.path.basename(out_path)} ({size_bytes / (1024*1024):.2f} MB, Audio OK)")
                     except Exception as dl_err:
                         log(f"  ⚠️ Error downloading retry Scene {sc_num:02d}: {dl_err}")
             except Exception as r_err:
