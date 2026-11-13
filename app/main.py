@@ -15,6 +15,7 @@ import shutil
 from urllib.parse import quote_plus
 import websockets
 import asyncio
+import shutil
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RUNTIME_DIR = BASE_DIR / "runtime"
@@ -4394,18 +4395,83 @@ class MetaScanRequest(BaseModel):
     playlist_name: str = ""
 
 class MetaRunRequest(BaseModel):
-    posts: list[dict[str, Any]]
+    posts: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
+    main_folder: str = ""
+    subfolders_str: str = ""
+    subfolders: str = ""
+    video_prefix: str = "combined"
+    start_date: str = ""
+    start_hour: int | str = 18
+    folder_mode: str = "generic"
     target_url: str = ""
+    preset_name: str = ""
+    preset: str = ""
     job_id: str | None = None
     delay_min: float = 5.0
     delay_max: float = 15.0
     playlist_name: str = ""
 
-def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", delay_min: float = 5.0, delay_max: float = 15.0):
+def resolve_composer_target_url(target_url: str = "", preset_name: str = "", driver = None) -> str:
+    """Resolves composer URL from target_url, named preset, active tab, or configured default preset."""
+    url = (target_url or "").strip()
+    if url:
+        return url
+
+    p_name = (preset_name or "").strip()
+
+    # 1. Search candidate config files for preset
+    candidate_files = []
+    if "CONFIG_FILE" in globals() and CONFIG_FILE:
+        candidate_files.append(CONFIG_FILE)
+    if "SETTINGS_FILE" in globals() and SETTINGS_FILE:
+        candidate_files.append(SETTINGS_FILE)
+    if "DEFAULTS_FILE" in globals() and DEFAULTS_FILE:
+        candidate_files.append(DEFAULTS_FILE)
+
+    for cf in candidate_files:
+        if cf and os.path.isfile(str(cf)):
+            try:
+                with open(cf, "r", encoding="utf-8") as f:
+                    c_data = json.load(f)
+                    for group in ("facebook_presets", "meta_presets"):
+                        presets = c_data.get(group, {})
+                        if isinstance(presets, dict):
+                            if p_name:
+                                for name, val in presets.items():
+                                    if name.strip().lower() == p_name.lower() and isinstance(val, dict):
+                                        p_url = val.get("page_url") or val.get("channel_url") or val.get("url") or val.get("composer_url") or ""
+                                        if p_url:
+                                            log(f"[Meta Auto Post] 📋 ใช้ URL จาก Preset '{name}': {p_url}")
+                                            return p_url
+                            elif not p_name:
+                                for name, val in presets.items():
+                                    if isinstance(val, dict):
+                                        p_url = val.get("page_url") or val.get("channel_url") or val.get("url") or val.get("composer_url") or ""
+                                        if p_url:
+                                            log(f"[Meta Auto Post] 📋 ใช้ URL จาก Preset '{name}': {p_url}")
+                                            return p_url
+            except Exception:
+                pass
+
+    # 2. Check active browser tab if available
+    if driver:
+        try:
+            curr = driver.current_url or ""
+            if "facebook.com" in curr.lower():
+                log(f"[Meta Auto Post] 🌐 ตรวจพบ URL หน้าปัจจุบันบนเบราว์เซอร์: {curr}")
+                return curr
+        except Exception:
+            pass
+
+    return ""
+
+def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", delay_min: float = 5.0, delay_max: float = 15.0, preset_name: str = ""):
     global global_meta_progress
     import os
     import sys
     import time
+    import json
     from datetime import datetime
     from selenium.webdriver.common.keys import Keys
     from selenium.webdriver.common.by import By
@@ -4439,6 +4505,20 @@ def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", del
                 log("[Meta Auto Post Error] เบราว์เซอร์ไม่ได้เปิดหน้า Meta อยู่ กรุณาเปิดหน้าเพจ Meta Business Suite ก่อนเริ่มทำงาน")
                 return
 
+        # Normalize post items for runner flexibility
+        norm_posts = []
+        for itm in posts:
+            norm = dict(itm)
+            v_path = itm.get("video_path") or itm.get("path") or itm.get("file") or itm.get("video_file") or itm.get("video") or ""
+            cap = itm.get("caption") or itm.get("text") or itm.get("prompt") or itm.get("prompt_text") or itm.get("caption_text") or itm.get("description") or ""
+            sch = itm.get("scheduled_datetime") or itm.get("schedule_time") or itm.get("datetime") or itm.get("date") or ""
+            sub = itm.get("subfolder_name") or itm.get("title") or itm.get("name") or (os.path.basename(os.path.dirname(v_path)) if v_path else "")
+            norm["video_path"] = v_path
+            norm["caption"] = cap
+            norm["scheduled_datetime"] = sch
+            norm["subfolder_name"] = sub
+            norm_posts.append(norm)
+
         from app.meta_autopost import run_meta_autopost_batch
 
         def _on_progress(prog_data: dict[str, Any]):
@@ -4456,13 +4536,13 @@ def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", del
 
         global_meta_progress["status"] = "completed" if res["ok"] else "completed_with_errors"
         global_meta_progress["percent"] = 100
-        global_meta_progress["current"] = len(posts)
+        global_meta_progress["current"] = len(norm_posts)
         global_meta_progress["errors"] = res.get("errors", [])
         if res["ok"]:
             global_meta_progress["message"] = f"✅ โพสต์ตามคิวสำเร็จครบทั้งหมด {res['success_count']} รายการ"
         else:
             first_err = res["errors"][0] if res.get("errors") else "พบข้อผิดพลาด"
-            global_meta_progress["message"] = f"เสร็จสิ้น {res['success_count']}/{len(posts)} รายการ: {first_err}"
+            global_meta_progress["message"] = f"เสร็จสิ้น {res['success_count']}/{len(norm_posts)} รายการ: {first_err}"
 
     except Exception as e:
         log(f"[Meta Auto Post Error] {e}")
@@ -4472,9 +4552,24 @@ def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", del
 @app.post("/api/meta-autopost/run")
 def run_meta_autopost(req: MetaRunRequest) -> dict[str, Any]:
     global global_meta_progress
-    posts = req.posts
+    posts = list(req.posts or req.items or [])
+
+    # If posts/items empty, but main_folder provided, auto-scan via runner mode
+    if not posts and req.main_folder:
+        scan_req = MetaScanRequest(
+            main_folder=req.main_folder,
+            subfolders_str=req.subfolders_str or req.subfolders,
+            video_prefix=req.video_prefix,
+            start_date=req.start_date,
+            start_hour=req.start_hour,
+            folder_mode=req.folder_mode
+        )
+        scan_res = scan_meta_autopost(scan_req)
+        scanned_items = scan_res.get("items", [])
+        posts = [it for it in scanned_items if it.get("video_path") and (it.get("checked", True) or it.get("has_video"))]
+
     if not posts:
-        raise HTTPException(status_code=400, detail="ไม่มีรายการโพสต์ให้ดำเนินการ")
+        raise HTTPException(status_code=400, detail="ไม่มีรายการโพสต์ให้ดำเนินการ (กรุณาระบุ posts, items หรือ main_folder ที่ถูกต้อง)")
 
     req_pl = (getattr(req, "playlist_name", "") or "").strip()
     if req_pl:
@@ -4494,9 +4589,10 @@ def run_meta_autopost(req: MetaRunRequest) -> dict[str, Any]:
     log(f"[Meta Auto Post] Received batch run request for {len(posts)} items (Delay: {req.delay_min}s - {req.delay_max}s)")
     
     import threading
+    p_name = req.preset_name or req.preset
     t = threading.Thread(
         target=_meta_autopost_worker,
-        args=(posts, req.target_url, req.delay_min, req.delay_max),
+        args=(posts, req.target_url, req.delay_min, req.delay_max, p_name),
         daemon=True
     )
     t.start()
@@ -5035,6 +5131,10 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
         has_cap = bool(caption_text)
         has_aff = bool(affiliate_url)
 
+        is_lakorn = (folder_mode == "lakorn")
+        is_ready = bool(has_vid and has_cap and (has_aff or not is_lakorn))
+        status = "ready" if is_ready else ("missing_affiliate" if (is_lakorn and not has_aff) else "warning")
+
         items.append({
             "id": len(items) + 1,
             "checked": bool(has_vid and has_cap),
@@ -5335,8 +5435,18 @@ global_facebook_progress: dict[str, Any] = {
 }
 
 class FacebookRunRequest(BaseModel):
-    posts: list[dict[str, Any]]
+    posts: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
+    main_folder: str = ""
+    subfolders_str: str = ""
+    subfolders: str = ""
+    video_prefix: str = "combined"
+    start_date: str = ""
+    start_hour: int | str = 18
+    folder_mode: str = "generic"
     target_url: str = ""
+    preset_name: str = ""
+    preset: str = ""
     delay_min: float = 5.0
     delay_max: float = 15.0
 
@@ -5355,7 +5465,7 @@ FacebookRunRequest.model_rebuild()
 FacebookScanRequest.model_rebuild()
 FacebookOpenUrlRequest.model_rebuild()
 
-def _facebook_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", delay_min: float = 5.0, delay_max: float = 15.0):
+def _facebook_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", delay_min: float = 5.0, delay_max: float = 15.0, preset_name: str = ""):
     global global_facebook_progress
     try:
         driver = _get_facebook_driver()
@@ -5365,15 +5475,7 @@ def _facebook_autopost_worker(posts: list[dict[str, Any]], target_url: str = "",
             log("[Facebook Auto Post] Error: Chrome 9222 driver is not attached")
             return
 
-        clean_url = target_url.strip() if target_url else ""
-        if not clean_url:
-            try:
-                curr = driver.current_url.lower()
-                if "facebook.com" in curr:
-                    clean_url = driver.current_url
-                    log(f"[Facebook Auto Post] ใช้แท็บ Facebook ปัจจุบันบนเบราว์เซอร์: {clean_url}")
-            except Exception:
-                pass
+        clean_url = resolve_composer_target_url(target_url=target_url, preset_name=preset_name, driver=driver)
 
         from app.facebook_autopost import run_facebook_autopost_batch, reset_facebook_stop, find_sample_affiliate_url
 
@@ -5426,9 +5528,20 @@ def _facebook_autopost_worker(posts: list[dict[str, Any]], target_url: str = "",
 @app.post("/api/facebook-autopost/run")
 def run_facebook_autopost(req: FacebookRunRequest) -> dict[str, Any]:
     global global_facebook_progress
-    posts = req.posts
+    posts = list(req.posts or req.items or [])
+    if not posts and req.main_folder:
+        scan_req = FacebookScanRequest(
+            main_folder=req.main_folder,
+            subfolders_str=req.subfolders_str or req.subfolders,
+            video_prefix=req.video_prefix,
+            start_date=req.start_date,
+            start_hour=req.start_hour,
+            folder_mode=req.folder_mode
+        )
+        scan_res = scan_facebook_autopost_endpoint(scan_req)
+        posts = [it for it in scan_res.get("items", []) if it.get("video_path") and (it.get("checked", True) or it.get("has_video"))]
     if not posts:
-        raise HTTPException(status_code=400, detail="ไม่มีรายการโพสต์ให้ดำเนินการ")
+        raise HTTPException(status_code=400, detail="ไม่มีรายการโพสต์ให้ดำเนินการ (กรุณาระบุ posts, items หรือ main_folder ที่ถูกต้อง)")
 
     global_facebook_progress = {
         "status": "running",
@@ -5442,9 +5555,10 @@ def run_facebook_autopost(req: FacebookRunRequest) -> dict[str, Any]:
     log(f"[Facebook Auto Post] Received batch run request for {len(posts)} items (Delay: {req.delay_min}s - {req.delay_max}s)")
     
     import threading
+    p_name = req.preset_name or req.preset
     t = threading.Thread(
         target=_facebook_autopost_worker,
-        args=(posts, req.target_url, req.delay_min, req.delay_max),
+        args=(posts, req.target_url, req.delay_min, req.delay_max, p_name),
         daemon=True
     )
     t.start()
@@ -7913,7 +8027,7 @@ class SeedanceRunRequest(BaseModel):
     items: list[dict[str, Any]]
     model: Optional[str] = None
     aspect_ratio: Optional[str] = None
-    duration: Optional[int] = None
+    duration: Optional[Union[int, str]] = None
     delay_min: float = 5.0
     delay_max: float = 15.0
     click_generate: bool = False
@@ -7925,7 +8039,7 @@ class SeedanceRunRequest(BaseModel):
 class SeedanceApplySettingsRequest(BaseModel):
     model: Optional[str] = None
     aspect_ratio: Optional[str] = None
-    duration: Optional[int] = None
+    duration: Optional[Union[int, str]] = None
     prompt_text: Optional[str] = None
     image_path: Optional[str] = None
     image_paths: Optional[list[str]] = None
@@ -7939,7 +8053,7 @@ class SeedanceDebugStepRequest(BaseModel):
     step: str
     model: Optional[str] = "fast"
     aspect_ratio: Optional[str] = "9:16"
-    duration: Optional[int] = 15
+    duration: Optional[Union[int, str]] = 15
     image_path: Optional[str] = None
     image_paths: Optional[list[str]] = None
     prompt_text: Optional[str] = None
@@ -8369,7 +8483,12 @@ def api_seedance_debug_step(req: SeedanceDebugStepRequest) -> dict[str, Any]:
             return {"ok": True, "message": f"ตั้งค่าอัตราส่วน '{req.aspect_ratio}' สำเร็จ", "result": res}
 
         elif step == "duration":
-            dur = req.duration or 15
+            dur = 15
+            if req.duration is not None and str(req.duration).strip().lower() != "auto":
+                try:
+                    dur = int(req.duration)
+                except (ValueError, TypeError):
+                    dur = 15
             res = set_seedance_duration(driver, dur)
             return {"ok": True, "message": f"ตั้งค่าระยะเวลา {dur}s สำเร็จ", "result": dur}
 
