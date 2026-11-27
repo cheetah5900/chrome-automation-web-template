@@ -1,7 +1,10 @@
 import os
+import re
 import sys
 import time
 import random
+import shutil
+import tempfile
 import subprocess
 import argparse
 import urllib.parse
@@ -11,8 +14,10 @@ from typing import Any, Callable, Optional
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.common.exceptions import UnexpectedAlertPresentException, NoAlertPresentException
 
 from app.browser import browser_manager
+from app.chrome_port_lock import chrome_port_lock
 
 def log(msg: str) -> None:
     print(msg)
@@ -226,13 +231,371 @@ def fast_poll(driver, js_expr: str, timeout: float = 30.0, poll_interval: float 
     return None
 
 # ==============================================================================
+# Caption Resolution & Safe Navigation Helpers
+# ==============================================================================
+
+_UNSAVED_DIALOG_KEYWORDS = (
+    "leave", "discard", "unsaved", "changes you made", "lose your",
+    "ละทิ้ง", "ออกจากการ", "ยังไม่ได้บันทึก", "ยกเลิกการแก้ไข",
+)
+_LEAVE_CONFIRM_LABELS = (
+    "leave", "leave page", "leave without saving", "discard", "discard post",
+    "discard changes", "confirm", "ok", "yes",
+    "ออก", "ออกจากหน้านี้", "ละทิ้ง", "ยืนยัน",
+)
+_LEAVE_CANCEL_LABELS = ("cancel", "stay", "keep editing", "ยกเลิก", "อยู่ต่อ")
+
+
+def _natural_sort_key_local(s: str) -> list[Any]:
+    """Splits text into lowercase strings and integers for deterministic sorting."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", s or "")]
+
+
+def _read_caption_file_utf8(file_path: str) -> str:
+    """Reads a caption file trying utf-8, utf-8-sig, then latin-1."""
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    for enc in ("utf-8", "utf-8-sig"):
+        try:
+            with open(file_path, "r", encoding=enc) as f:
+                return f.read().strip()
+        except UnicodeDecodeError:
+            continue
+        except Exception:
+            return ""
+    try:
+        with open(file_path, "r", encoding="latin-1", errors="ignore") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def _find_caption_file_in_folder(folder_path: str) -> str:
+    """Discovers the best caption file inside a folder or its caption subdirectories."""
+    if not folder_path or not os.path.isdir(folder_path):
+        return ""
+
+    search_dirs = []
+    for sub in ("8 - Caption", "9 - Caption", "Caption", "caption"):
+        cand = os.path.join(folder_path, sub)
+        if os.path.isdir(cand):
+            search_dirs.append(cand)
+    search_dirs.append(folder_path)
+
+    for c_dir in search_dirs:
+        try:
+            files = os.listdir(c_dir)
+        except Exception:
+            continue
+
+        for f in files:
+            full = os.path.join(c_dir, f)
+            if f.lower() in ("caption.md", "captions.md") and os.path.isfile(full):
+                return full
+
+        for f in sorted(files, key=_natural_sort_key_local):
+            full = os.path.join(c_dir, f)
+            if any(f.lower().endswith(ext) for ext in (".md", ".txt")) and f.lower() != "title.txt" and os.path.isfile(full):
+                return full
+
+    for c_dir in search_dirs:
+        title_cand = os.path.join(c_dir, "title.txt")
+        if os.path.isfile(title_cand):
+            return title_cand
+    return ""
+
+
+def resolve_item_caption(item: dict[str, Any]) -> str:
+    """Resolves non-empty caption text from direct fields, explicit file paths, or video folder."""
+    if not isinstance(item, dict):
+        return ""
+
+    for key in ("caption", "text", "caption_text", "description", "prompt", "prompt_text"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    video_path = str(
+        item.get("video_path") or item.get("path") or item.get("file") or item.get("video_file") or item.get("video") or ""
+    ).strip()
+    base_dirs = []
+    sub_path = str(item.get("subfolder_path") or "").strip()
+    if sub_path:
+        base_dirs.append(os.path.expanduser(sub_path))
+    if video_path:
+        v_dir = os.path.dirname(os.path.expanduser(video_path))
+        if v_dir:
+            base_dirs.append(v_dir)
+            if os.path.basename(v_dir).lower() in ("6 - videos", "10 - final", "videos"):
+                base_dirs.append(os.path.dirname(v_dir))
+
+    for key in ("caption_path", "caption_file"):
+        raw_path = str(item.get(key) or "").strip()
+        if not raw_path:
+            continue
+        expanded = os.path.expanduser(raw_path)
+        candidates = [expanded] if os.path.isabs(expanded) else [os.path.join(d, expanded) for d in base_dirs]
+        for cand in candidates:
+            content = _read_caption_file_utf8(cand)
+            if content:
+                return content
+
+    for d in base_dirs:
+        found = _find_caption_file_in_folder(d)
+        if found:
+            content = _read_caption_file_utf8(found)
+            if content:
+                return content
+
+    return ""
+
+
+def _accept_js_alert_if_present(driver) -> bool:
+    """Accepts any native browser JavaScript alert or beforeunload dialog."""
+    try:
+        driver.switch_to.alert.accept()
+        return True
+    except NoAlertPresentException:
+        return False
+    except Exception:
+        try:
+            driver.execute_cdp_cmd("Page.handleJavaScriptDialog", {"accept": True})
+            return True
+        except Exception:
+            return False
+
+
+def _dismiss_unsaved_leave_dialogs(driver, timeout: float = 3.0) -> bool:
+    """Dismisses native JS alerts and Meta in-page Leave/Discard modals during intentional navigation."""
+    deadline = time.time() + max(0.0, timeout)
+    dismissed = False
+    while time.time() <= deadline:
+        if is_meta_stopped():
+            raise RuntimeError("🛑 Force Stop: ผู้ใช้สั่งหยุดการทำงาน")
+
+        if _accept_js_alert_if_present(driver):
+            dismissed = True
+            time.sleep(0.3)
+
+        try:
+            clicked_modal = driver.execute_script(
+                """
+                const kw = arguments[0];
+                const confirmLabels = arguments[1];
+                const cancelLabels = arguments[2];
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+                for (const dlg of dialogs) {
+                    const text = (dlg.innerText || '').toLowerCase();
+                    if (!kw.some(k => text.includes(k))) continue;
+                    const btns = Array.from(dlg.querySelectorAll('button, [role="button"]'));
+                    for (const btn of btns) {
+                        const label = (btn.innerText || btn.getAttribute('aria-label') || '').trim().toLowerCase();
+                        if (!label || cancelLabels.includes(label)) continue;
+                        if (confirmLabels.includes(label) && btn.getAttribute('aria-disabled') !== 'true' && !btn.disabled) {
+                            btn.click();
+                            return label;
+                        }
+                    }
+                }
+                return null;
+                """,
+                list(_UNSAVED_DIALOG_KEYWORDS),
+                list(_LEAVE_CONFIRM_LABELS),
+                list(_LEAVE_CANCEL_LABELS),
+            )
+            if isinstance(clicked_modal, str) and clicked_modal:
+                log(f"[Meta Nav] ✅ ยืนยันออกจากหน้าเดิม (คลิก '{clicked_modal}' ในกล่องแจ้งเตือน)")
+                dismissed = True
+                time.sleep(0.5)
+                _accept_js_alert_if_present(driver)
+                return True
+        except Exception:
+            pass
+
+        time.sleep(0.25)
+
+    return dismissed
+
+
+def _safe_navigate_discarding_unsaved(driver, target_url: str) -> None:
+    """Navigates to target_url cleanly even if an unsaved-changes prompt or modal blocks leaving."""
+    _accept_js_alert_if_present(driver)
+    try:
+        driver.execute_script("try { window.onbeforeunload = null; } catch (e) {}")
+    except Exception:
+        pass
+
+    try:
+        driver.get(target_url)
+    except UnexpectedAlertPresentException:
+        _accept_js_alert_if_present(driver)
+        time.sleep(0.3)
+        driver.get(target_url)
+    except Exception:
+        if _accept_js_alert_if_present(driver):
+            time.sleep(0.3)
+            driver.get(target_url)
+        else:
+            raise
+
+    dismissed = _dismiss_unsaved_leave_dialogs(driver, timeout=2.5)
+    if dismissed:
+        parsed_target = urllib.parse.urlparse(target_url)
+        target_host = parsed_target.netloc.lower()
+        target_path = parsed_target.path.rstrip("/").lower()
+        try:
+            curr_parsed = urllib.parse.urlparse((driver.current_url or "").lower())
+            if target_host not in curr_parsed.netloc or (target_path and target_path not in curr_parsed.path):
+                driver.get(target_url)
+        except Exception:
+            driver.get(target_url)
+
+
+# ==============================================================================
 # Modular Step Functions (Callable individually or in batch)
 # ==============================================================================
+
+_NOTIF_OVERRIDE_JS = """
+(() => {
+    try {
+        if (window.__metaNotifBlocked) return;
+        window.__metaNotifBlocked = true;
+        if (typeof window.Notification !== 'undefined') {
+            try {
+                Object.defineProperty(window.Notification, 'requestPermission', {
+                    configurable: true,
+                    writable: true,
+                    value: function(cb) {
+                        if (typeof cb === 'function') {
+                            try { cb('denied'); } catch (e) {}
+                        }
+                        return Promise.resolve('denied');
+                    }
+                });
+            } catch (e) {
+                try {
+                    window.Notification.requestPermission = function(cb) {
+                        if (typeof cb === 'function') {
+                            try { cb('denied'); } catch (err) {}
+                        }
+                        return Promise.resolve('denied');
+                    };
+                } catch (e2) {}
+            }
+        }
+    } catch (e) {}
+})();
+"""
+
+
+def _dismiss_inpage_notification_prompt(driver) -> bool:
+    """Dismisses Meta in-page notification prompt dialogs by clicking Block / Don't allow / Not now."""
+    try:
+        clicked_label = driver.execute_script("""
+            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'));
+            const promptKeywords = [
+                'show notifications',
+                'turn on notifications',
+                'allow notifications',
+                'push notifications',
+                'การแจ้งเตือน'
+            ];
+            const denyLabels = [
+                'block',
+                "don't allow",
+                'dont allow',
+                'not now',
+                'deny',
+                'บล็อก',
+                'ไม่อนุญาต',
+                'ไว้ทีหลัง'
+            ];
+            for (const dlg of dialogs) {
+                if (!dlg || dlg.offsetParent === null) continue;
+                const txt = (dlg.innerText || '').toLowerCase();
+                if (!promptKeywords.some(k => txt.includes(k))) continue;
+                const btns = Array.from(dlg.querySelectorAll('button, [role="button"]'));
+                const target = btns.find(b => {
+                    if (!b || b.offsetParent === null) return false;
+                    if (b.getAttribute('aria-disabled') === 'true' || b.disabled === true) return false;
+                    const t = (b.innerText || b.getAttribute('aria-label') || '').trim().toLowerCase();
+                    if (!t || t.length > 30) return false;
+                    return denyLabels.some(lbl => t === lbl || t.startsWith(lbl));
+                });
+                if (target) {
+                    target.click();
+                    return (target.innerText || target.getAttribute('aria-label') || 'block').trim();
+                }
+            }
+            return null;
+        """)
+        if clicked_label:
+            log(f"[Meta Guard] 🔕 ปิดป๊อปอัป Notification ในหน้าเว็บแล้ว (คลิก '{clicked_label}')")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def block_web_push_notifications(driver, target_url: str = "") -> dict[str, Any]:
+    """Blocks Chrome Web Push Notifications ('Show notifications') via CDP permissions, JS hook, and DOM fallback."""
+    origins: list[str] = ["https://business.facebook.com", "https://www.facebook.com"]
+    if target_url:
+        try:
+            parsed = urllib.parse.urlparse(target_url.strip())
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                origin = f"{parsed.scheme}://{parsed.netloc}"
+                if origin not in origins:
+                    origins.append(origin)
+        except Exception:
+            pass
+
+    blocked_origins: list[str] = []
+    if hasattr(driver, "execute_cdp_cmd"):
+        for origin in origins:
+            try:
+                driver.execute_cdp_cmd("Browser.setPermission", {
+                    "origin": origin,
+                    "permission": {"name": "notifications"},
+                    "setting": "denied",
+                })
+                blocked_origins.append(origin)
+            except Exception:
+                pass
+            try:
+                driver.execute_cdp_cmd("Browser.setPermission", {
+                    "origin": origin,
+                    "permission": {"name": "push", "userVisibleOnly": True},
+                    "setting": "denied",
+                })
+            except Exception:
+                pass
+
+        try:
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _NOTIF_OVERRIDE_JS})
+        except Exception:
+            pass
+
+    try:
+        driver.execute_script(_NOTIF_OVERRIDE_JS)
+    except Exception:
+        pass
+
+    dismissed = _dismiss_inpage_notification_prompt(driver)
+    if blocked_origins:
+        log(f"[Meta Guard] 🔕 บล็อก Web Push Notifications แล้ว ({', '.join(blocked_origins)})")
+    return {
+        "blocked_origins": blocked_origins,
+        "dismissed_inpage": dismissed,
+    }
+
 
 def step_1_open_composer(driver, composer_url: str) -> bool:
     """Step 1: Safely focus/recover browser tab, navigate to composer URL, and verify URL & composer readiness."""
     composer_url = (composer_url or "").strip()
-    if "/latest/composer?" in composer_url:
+    if "/latest/posts/scheduled_posts" in composer_url:
+        composer_url = composer_url.replace("/latest/posts/scheduled_posts", "/latest/reels_composer")
+    elif "/latest/composer?" in composer_url:
         composer_url = composer_url.replace("/latest/composer?", "/latest/reels_composer?")
     elif composer_url.endswith("/latest/composer"):
         composer_url = composer_url.replace("/latest/composer", "/latest/reels_composer")
@@ -242,6 +605,7 @@ def step_1_open_composer(driver, composer_url: str) -> bool:
 
     # 1. Ensure driver has a live window handle and focus it
     ensure_active_window(driver, target_url=composer_url)
+    block_web_push_notifications(driver, target_url=composer_url)
     focus_9222_browser_tab(driver)
     time.sleep(0.2)
 
@@ -253,18 +617,18 @@ def step_1_open_composer(driver, composer_url: str) -> bool:
         curr_url = driver.current_url
         if curr_url.split("?")[0] == composer_url.split("?")[0] and "reels_composer" in curr_url:
             log("[Meta Step 1] กำลังอยู่ในหน้า Composer เดิม ทำการรีเฟรชเพื่อให้ได้ฟอร์มใหม่...")
-            driver.get(composer_url)
+            _safe_navigate_discarding_unsaved(driver, composer_url)
             needs_navigate = False
     except Exception:
         needs_navigate = True
 
     if needs_navigate:
         try:
-            driver.get(composer_url)
+            _safe_navigate_discarding_unsaved(driver, composer_url)
         except Exception as get_err:
-            log(f"[Meta Step 1 Warning] driver.get failed ({get_err}), attempting recovery...")
+            log(f"[Meta Step 1 Warning] navigation failed ({get_err}), attempting recovery...")
             ensure_active_window(driver, target_url=composer_url)
-            driver.get(composer_url)
+            _safe_navigate_discarding_unsaved(driver, composer_url)
 
     # 2. VERIFY URL NAVIGATION: Check whether browser has actually reached the target link
     log("[Meta Step 1] 🔍 กำลังตรวจสอบการเปิดลิงก์บนเบราว์เซอร์...")
@@ -274,6 +638,7 @@ def step_1_open_composer(driver, composer_url: str) -> bool:
     nav_start = time.time()
     navigated = False
     last_detected_url = ""
+    target_needs_composer = "reels_composer" in composer_url.lower()
 
     while time.time() - nav_start < 20.0:
         if is_meta_stopped():
@@ -281,10 +646,9 @@ def step_1_open_composer(driver, composer_url: str) -> bool:
         try:
             curr = driver.current_url.lower()
             last_detected_url = curr
-            if target_host in curr or "facebook.com" in curr:
-                # Check for login redirect
-                if "login" in curr or "checkpoint" in curr:
-                    raise RuntimeError(f"⚠️ เบราว์เซอร์ถูกเปลี่ยนเส้นทางไปหน้า Login ({curr}) กรุณาเข้าสู่ระบบ Facebook บนเบราว์เซอร์นี้ก่อนรัน Auto Post")
+            if "login" in curr or "checkpoint" in curr:
+                raise RuntimeError(f"⚠️ เบราว์เซอร์ถูกเปลี่ยนเส้นทางไปหน้า Login ({curr}) กรุณาเข้าสู่ระบบ Facebook บนเบราว์เซอร์นี้ก่อนรัน Auto Post")
+            if target_host in curr and (not target_needs_composer or "reels_composer" in curr):
                 navigated = True
                 break
         except Exception as e:
@@ -334,226 +698,713 @@ def step_1_open_composer(driver, composer_url: str) -> bool:
     if not ready:
         raise RuntimeError("หน้าต่าง Composer ไม่พร้อมทำงานภายในเวลา 40 วินาที (ไม่พบปุ่ม Add video หรือช่องอัปโหลดวิดีโอ)")
 
+    _dismiss_inpage_notification_prompt(driver)
     log("[Meta Step 1] ✅ หน้าต่าง Composer พร้อมใช้งานเรียบร้อยแล้ว")
     return True
 
-def step_2_upload_video(driver, video_path: str) -> bool:
-    """Step 2: Uploads video silently without opening system dialog or stealing window focus."""
+_UF_DATALESS = 0x40000000
+
+
+def _is_cloud_or_dataless_file(path: str) -> bool:
+    """Returns True if the video resides in CloudStorage or has macOS UF_DATALESS flag."""
+    if "/Library/CloudStorage/" in os.path.abspath(path):
+        return True
+    try:
+        st = os.stat(path)
+        return bool(getattr(st, "st_flags", 0) & _UF_DATALESS)
+    except OSError:
+        return False
+
+
+def _stage_video_locally_if_needed(video_path: str) -> tuple[str, Optional[str]]:
+    """Hydrates and copies CloudStorage/dataless videos to a local temp directory in 4MB chunks."""
+    if not _is_cloud_or_dataless_file(video_path):
+        return (video_path, None)
+
+    tmp_dir = tempfile.mkdtemp(prefix="meta_video_stage_")
+    staged_path = os.path.join(tmp_dir, os.path.basename(video_path))
+    start_ts = time.time()
+    chunk_size = 4 * 1024 * 1024
+    log(f"[Meta Step 2] ⬇️ กำลังดึงไฟล์จาก Cloud มาพักบนเครื่อง: {os.path.basename(video_path)}")
+
+    try:
+        with open(video_path, "rb") as src, open(staged_path, "wb") as dst:
+            while True:
+                if is_meta_stopped():
+                    raise RuntimeError("🛑 Force Stop: ผู้ใช้สั่งหยุดการทำงาน")
+                chunk = src.read(chunk_size)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        size_bytes = os.path.getsize(staged_path)
+        if size_bytes <= 0:
+            raise RuntimeError(f"ไฟล์ที่คัดลอกมีขนาด 0 ไบต์: {staged_path}")
+        size_mb = size_bytes / (1024 * 1024)
+        elapsed = time.time() - start_ts
+        log(f"[Meta Step 2] ✅ พักไฟล์ลงเครื่องเรียบร้อย ({size_mb:.1f} MB ใน {elapsed:.1f}s)")
+        return (staged_path, tmp_dir)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def step_2_upload_video(
+    driver,
+    video_path: str,
+    port: int = 9222,
+    upload_100_timeout: float = 180.0,
+    zero_stall_timeout: float = 40.0,
+    mid_stall_timeout: float = 60.0,
+) -> bool:
+    """Step 2: Uploads video silently without opening system dialog and waits for 100% upload settle."""
     if not os.path.exists(video_path):
         raise FileNotFoundError(f"ไม่พบไฟล์วิดีโอ: {video_path}")
 
-    log(f"[Meta Step 2] กำลังเตรียมอัปโหลดไฟล์วิดีโอ (โหมดเบื้องหลัง Stealth): {os.path.basename(video_path)}")
+    upload_path, stage_dir = _stage_video_locally_if_needed(video_path)
+    try:
+        log(f"[Meta Step 2] กำลังเตรียมอัปโหลดไฟล์วิดีโอ (โหมดเบื้องหลัง Stealth): {os.path.basename(video_path)}")
 
-    # 1. Install stealth interceptor for input[type="file"]
-    driver.execute_script('''
-        window.__stealthInput = null;
-        const origClick = HTMLInputElement.prototype.click;
-        HTMLInputElement.prototype.click = function() {
-            if (this.type === "file") {
-                this.id = "meta_stealth_file_input";
-                this.style.display = "block";
-                this.style.opacity = "0.01";
-                this.style.position = "fixed";
-                this.style.top = "0px";
-                this.style.left = "0px";
-                if (!document.body.contains(this)) {
-                    document.body.appendChild(this);
+        # 1. Install stealth interceptor for input[type="file"]
+        driver.execute_script('''
+            window.__stealthInput = null;
+            const origClick = HTMLInputElement.prototype.click;
+            HTMLInputElement.prototype.click = function() {
+                if (this.type === "file") {
+                    this.id = "meta_stealth_file_input";
+                    this.style.display = "block";
+                    this.style.opacity = "0.01";
+                    this.style.position = "fixed";
+                    this.style.top = "0px";
+                    this.style.left = "0px";
+                    if (!document.body.contains(this)) {
+                        document.body.appendChild(this);
+                    }
+                    window.__stealthInput = this;
+                    return;
                 }
-                window.__stealthInput = this;
-                return;
-            }
-            return origClick.apply(this, arguments);
-        };
-    ''')
+                return origClick.apply(this, arguments);
+            };
+        ''')
 
-    # 2. Locate and click Add video button
-    target_btn = fast_poll(driver, '''
-        const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
-        const direct = allBtns.find(b => {
-            const txt = (b.innerText || '').trim();
-            const rect = b.getBoundingClientRect();
-            const isVis = rect.width > 10 && rect.height > 10;
-            const isEnabled = b.getAttribute('aria-disabled') !== 'true';
-            return isVis && isEnabled && (txt.includes('Add video') || txt.includes('Add Video') || txt.includes('Upload video') || txt.includes('เพิ่มวิดีโอ'));
-        });
-        if (direct) return direct;
+        # 2. Locate and click Add video button
+        target_btn = fast_poll(driver, '''
+            const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
+            const direct = allBtns.find(b => {
+                const txt = (b.innerText || '').trim();
+                const rect = b.getBoundingClientRect();
+                const isVis = rect.width > 10 && rect.height > 10;
+                const isEnabled = b.getAttribute('aria-disabled') !== 'true';
+                return isVis && isEnabled && (txt.includes('Add video') || txt.includes('Add Video') || txt.includes('Upload video') || txt.includes('เพิ่มวิดีโอ'));
+            });
+            if (direct) return direct;
 
-        const textEls = Array.from(document.querySelectorAll('div, span, button')).filter(el => {
-            const t = (el.innerText || '').trim();
-            return (t === 'Add video' || t === 'Add Video' || t === 'Upload video' || t === 'Add photo/video') && el.children.length === 0;
-        });
-        for (const tEl of textEls) {
-            const btnParent = tEl.closest('[role="button"], button');
-            if (btnParent) {
-                const rect = btnParent.getBoundingClientRect();
-                if (rect.width > 10 && rect.height > 10 && btnParent.getAttribute('aria-disabled') !== 'true') {
-                    return btnParent;
+            const textEls = Array.from(document.querySelectorAll('div, span, button')).filter(el => {
+                const t = (el.innerText || '').trim();
+                return (t === 'Add video' || t === 'Add Video' || t === 'Upload video' || t === 'Add photo/video') && el.children.length === 0;
+            });
+            for (const tEl of textEls) {
+                const btnParent = tEl.closest('[role="button"], button');
+                if (btnParent) {
+                    const rect = btnParent.getBoundingClientRect();
+                    if (rect.width > 10 && rect.height > 10 && btnParent.getAttribute('aria-disabled') !== 'true') {
+                        return btnParent;
+                    }
                 }
             }
-        }
-        return null;
-    ''', timeout=35.0, poll_interval=0.2)
+            return null;
+        ''', timeout=35.0, poll_interval=0.2)
 
-    if not target_btn:
-        raise RuntimeError("ไม่พบปุ่ม Add video ที่พร้อมคลิกบนหน้าจอ (หมดเวลา 35 วินาที)")
+        if not target_btn:
+            raise RuntimeError("ไม่พบปุ่ม Add video ที่พร้อมคลิกบนหน้าจอ (หมดเวลา 35 วินาที)")
+
+        try:
+            driver.execute_script("arguments[0].click();", target_btn)
+        except Exception:
+            ActionChains(driver).move_to_element(target_btn).pause(0.05).click().perform()
+
+        time.sleep(0.5)
+
+        # 3. Locate stealth file input and send file path directly
+        stealth_el = None
+        try:
+            stealth_el = driver.find_element(By.ID, "meta_stealth_file_input")
+        except Exception:
+            pass
+
+        if stealth_el:
+            stealth_el.send_keys(upload_path)
+            log(f"[Meta Step 2] ✅ ส่งไฟล์วิดีโอเข้า Input สำเร็จแบบเงียบ (ไม่แย่งโฟกัสหน้าจอ)")
+        else:
+            log("[Meta Step 2] ⚠️ ไม่พบ stealth input -> ลอง fallback ผ่าน Dialog...")
+            upload_macos_file_dialog_fast(upload_path, port=port)
+
+        # 4. Poll until upload starts / UI recognizes the video
+        upload_started = fast_poll(driver, '''
+            const hasVideo = !!document.querySelector('video, div[role="progressbar"], div[class*="thumbnail" i], div[class*="preview" i]');
+            const shareActive = !!Array.from(document.querySelectorAll('div[role="button"], button')).find(b => b.innerText && b.innerText.trim().startsWith('Share') && b.getAttribute('aria-disabled') !== 'true');
+            return hasVideo || shareActive;
+        ''', timeout=25.0, poll_interval=0.25)
+
+        if not upload_started:
+            log(f"[Meta Step 2] ⚠️ ยังไม่พบแถบอัปโหลดภายใน 25 วินาที รอดูความคืบหน้าต่อ: {os.path.basename(video_path)}")
+
+        # 5. Wait until video upload reaches 100% AND Thumbnail/UI layout settles BEFORE caption insertion.
+        # Otherwise Meta mounts the Thumbnail section when hitting 100%, which re-renders Reel details
+        # and shifts/wipes uncommitted editor state.
+        log(f"[Meta Step 2] ⏳ กำลังรอวิดีโออัปโหลดครบ 100% ก่อนวาง Caption (Stall timeout: 0%>{zero_stall_timeout:.0f}s, mid>{mid_stall_timeout:.0f}s)...")
+        wait_start = time.time()
+        last_log = 0.0
+        upload_done = False
+        best_progress: float = -1.0
+        last_progress_time: float = wait_start
+
+        while time.time() - wait_start < upload_100_timeout:
+            if is_meta_stopped():
+                raise RuntimeError("🛑 Force Stop: ผู้ใช้สั่งหยุดการทำงาน")
+
+            state = driver.execute_script('''
+                const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
+                const shareBtn = allBtns.find(b => {
+                    const txt = (b.innerText || '').trim().toLowerCase();
+                    return (txt.startsWith('share') || txt.startsWith('แชร์')) && b.getBoundingClientRect().y < 150;
+                });
+                const shareEnabled = !!(shareBtn && shareBtn.getAttribute('aria-disabled') !== 'true');
+
+                let progressVal = null;
+                const pb = document.querySelector('[role="progressbar"]');
+                if (pb) {
+                    const rawVal = pb.getAttribute('aria-valuenow') || pb.getAttribute('aria-valuetext') || '';
+                    const m = String(rawVal).match(/([0-9]+(?:\\.[0-9]+)?)/);
+                    if (m) progressVal = parseFloat(m[1]);
+                }
+
+                const bodyText = document.body ? (document.body.innerText || '') : '';
+                const has100 = /\\b100%/.test(bodyText) || (progressVal !== null && progressVal >= 100);
+                const partialMatch = bodyText.match(/\\b([0-9]|[1-9][0-9])%/);
+                const hasPartial = (progressVal !== null && progressVal < 100) || (!!partialMatch && !has100);
+
+                const hasThumbnailBlock = Array.from(document.querySelectorAll('div, span, h2, h3')).some(el => {
+                    const t = (el.innerText || '').trim().toLowerCase();
+                    return el.offsetParent !== null && (
+                        t === 'choose thumbnail' ||
+                        t.startsWith('choose thumbnail') ||
+                        t === 'thumbnail' ||
+                        t.includes('ภาพขนาดย่อ')
+                    );
+                });
+                const hasVideoEl = !!document.querySelector('video');
+                const tb = document.querySelector('div[role="textbox"][contenteditable="true"]');
+
+                const done = !!tb && !hasPartial && (shareEnabled || has100 || (hasThumbnailBlock && hasVideoEl));
+                return {
+                    done: done,
+                    shareEnabled: shareEnabled,
+                    progressVal: progressVal,
+                    has100: has100,
+                    hasPartial: hasPartial,
+                    hasThumbnailBlock: hasThumbnailBlock,
+                    partialPct: partialMatch ? partialMatch[0] : (progressVal !== null ? progressVal + '%' : '')
+                };
+            ''')
+
+            if state and state.get("done"):
+                upload_done = True
+                break
+
+            now = time.time()
+            prog: Optional[float] = None
+            if isinstance(state, dict):
+                pv = state.get("progressVal")
+                if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                    prog = float(pv)
+                else:
+                    pct_raw = state.get("partialPct") or ""
+                    m_pct = re.search(r"([0-9]+(?:\.[0-9]+)?)", str(pct_raw))
+                    if m_pct:
+                        prog = float(m_pct.group(1))
+                    elif state.get("has100"):
+                        prog = 100.0
+                    elif state.get("hasPartial"):
+                        prog = 0.0
+
+            if prog is not None and prog > best_progress:
+                best_progress = prog
+                last_progress_time = now
+
+            stalled_sec = now - last_progress_time
+            if best_progress <= 0 and (now - wait_start) >= zero_stall_timeout:
+                raise RuntimeError(f"อัปโหลดวิดีโอค้างที่ 0% เกิน {zero_stall_timeout:.0f} วินาที ({os.path.basename(video_path)}) — สั่งรีเฟรชอัปโหลดใหม่")
+            if best_progress > 0 and stalled_sec >= mid_stall_timeout:
+                raise RuntimeError(f"อัปโหลดวิดีโอค้างที่ {best_progress:.0f}% ไม่คืบหน้าเกิน {mid_stall_timeout:.0f} วินาที ({os.path.basename(video_path)}) — สั่งรีเฟรชอัปโหลดใหม่")
+
+            if now - last_log >= 5.0:
+                last_log = now
+                pct_info = state.get("partialPct") if isinstance(state, dict) else ""
+                pct_str = f" ({pct_info})" if pct_info else ""
+                log(f"[Meta Step 2] ⏳ รออัปโหลดครบ 100%{pct_str} ({now - wait_start:.1f}s / {upload_100_timeout:.0f}s)...")
+
+            time.sleep(0.5)
+
+        # Settle pause so Thumbnail + Reel details finish re-rendering cleanly
+        time.sleep(1.5)
+
+        if not upload_done:
+            raise RuntimeError(f"อัปโหลดวิดีโอไม่สำเร็จภายใน {upload_100_timeout:.0f} วินาที ({os.path.basename(video_path)}) — สั่งรีเฟรชอัปโหลดใหม่")
+
+        log(f"[Meta Step 2] ✅ อัปโหลดวิดีโอครบ 100% และฟอร์มเสถียรเรียบร้อย: {os.path.basename(video_path)}")
+        return True
+    finally:
+        if stage_dir:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _normalize_caption_text(text: str) -> str:
+    """Collapses whitespace/newlines for reliable DOM caption comparison."""
+    return re.sub(r'\s+', ' ', (text or '')).strip()
+
+
+def _ensure_customise_switch_off(driver) -> None:
+    """Strict guard: NEVER enable 'Customise post for Facebook and Instagram'. Turn it off if somehow on."""
+    try:
+        turned_off = driver.execute_script('''
+            const switches = Array.from(document.querySelectorAll('input[role="switch"], [role="switch"]'));
+            let changed = false;
+            for (const sw of switches) {
+                const aria = (sw.getAttribute('aria-label') || '').toLowerCase();
+                let ctx = aria;
+                let p = sw.parentElement;
+                for (let i = 0; i < 4 && p && p !== document.body; i++) {
+                    ctx += ' ' + (p.innerText || '').toLowerCase();
+                    p = p.parentElement;
+                }
+                if (ctx.includes('customise') || ctx.includes('customize') || ctx.includes('กำหนดเอง')) {
+                    const checked = sw.getAttribute('aria-checked') === 'true' || sw.checked === true;
+                    if (checked) {
+                        sw.click();
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        ''')
+        if turned_off:
+            log("[Meta Guard] ⚠️ ตรวจพบสวิตช์ Customise post เปิดอยู่ -> สั่งปิดกลับทันที (ใช้แคปชั่นเดียวกันทั้งหมด)")
+            time.sleep(0.5)
+    except Exception as e:
+        log(f"[Meta Guard] Customise switch check warning: {e}")
+
+
+_FIND_CAPTION_TEXTBOX_JS = """
+const candidates = Array.from(document.querySelectorAll(
+    'div[role="textbox"][contenteditable="true"], div[contenteditable="true"][aria-label*="Write in the dialogue box"]'
+)).filter(el => !(el.getAttribute('aria-label') || '').toLowerCase().includes('comment as'));
+const visible = candidates.filter(el => el.offsetParent !== null && el.getBoundingClientRect().height > 10);
+const tb = visible[0] || candidates[0] || null;
+"""
+
+
+def _verify_caption_in_dom(driver, expected_caption: str) -> dict[str, Any]:
+    """Reads live textbox innerText and verifies normalized bounds, prefix, tail, and no duplicate hashtags."""
+    expected_norm = _normalize_caption_text(expected_caption)
+    if not expected_norm:
+        return {"ok": True, "actual": "", "actual_norm": "", "len": 0, "reason": "empty_expected"}
 
     try:
-        driver.execute_script("arguments[0].click();", target_btn)
+        actual_raw = driver.execute_script(f"""
+            {_FIND_CAPTION_TEXTBOX_JS}
+            if (!tb) return null;
+            return (tb.innerText !== undefined ? tb.innerText : tb.textContent) || '';
+        """)
+    except Exception as e:
+        return {"ok": False, "actual": "", "actual_norm": "", "len": 0, "reason": f"js_error: {e}"}
+
+    if actual_raw is None:
+        return {"ok": False, "actual": "", "actual_norm": "", "len": 0, "reason": "textbox_not_found"}
+
+    actual_norm = _normalize_caption_text(actual_raw)
+    if not actual_norm:
+        return {"ok": False, "actual": "", "actual_norm": "", "len": 0, "reason": "textbox_empty"}
+
+    min_len = max(1, int(len(expected_norm) * 0.85))
+    max_len = max(len(expected_norm) + 20, int(len(expected_norm) * 1.15))
+    prefix_len = min(30, len(expected_norm))
+    expected_prefix = expected_norm[:prefix_len]
+    tokens = expected_norm.split()
+    last_token = tokens[-1] if tokens else ""
+
+    tags = re.findall(r"#\S+", expected_norm)
+    hashtag_ok = True
+    if tags:
+        hashtag_ok = (actual_norm.count(tags[0]) <= expected_norm.count(tags[0])) and all(
+            actual_norm.count(t) <= expected_norm.count(t) for t in set(tags)
+        )
+
+    len_ok = min_len <= len(actual_norm) <= max_len
+    prefix_ok = expected_prefix in actual_norm
+    tail_ok = (last_token in actual_norm) if (last_token and len(expected_norm) > 20) else True
+
+    ok = bool(len_ok and prefix_ok and tail_ok and hashtag_ok)
+    reason = (
+        "matched"
+        if ok
+        else f"mismatch(len={len(actual_norm)}/{len(expected_norm)}, prefix={prefix_ok}, tail={tail_ok}, hashtag={hashtag_ok})"
+    )
+    return {
+        "ok": ok,
+        "actual": actual_raw,
+        "actual_norm": actual_norm,
+        "len": len(actual_norm),
+        "expected_len": len(expected_norm),
+        "reason": reason,
+    }
+
+
+def _scroll_and_find_textbox(driver):
+    """Scrolls Description textbox to viewport center so bottom footer bar never intercepts it."""
+    driver.execute_script(f"""
+        {_FIND_CAPTION_TEXTBOX_JS}
+        if (tb) {{
+            tb.scrollIntoView({{block: 'center', inline: 'nearest'}});
+        }}
+    """)
+    time.sleep(0.35)
+    tbs = driver.find_elements(
+        By.CSS_SELECTOR,
+        'div[role="textbox"][contenteditable="true"], div[contenteditable="true"][aria-label*="Write in the dialogue box"]',
+    )
+    filtered = []
+    for el in tbs:
+        try:
+            aria = (el.get_attribute("aria-label") or "").lower()
+            if "comment as" in aria:
+                continue
+            filtered.append(el)
+            if el.is_displayed():
+                return el
+        except Exception:
+            continue
+    return filtered[0] if filtered else (tbs[0] if tbs else None)
+
+
+def _send_cdp_key(
+    driver,
+    key: str,
+    code: str,
+    vk: int,
+    modifiers: int = 0,
+    commands: Optional[list[str]] = None,
+) -> None:
+    """Dispatches a rawKeyDown + keyUp pair via Chrome DevTools Protocol."""
+    down_params: dict[str, Any] = {
+        "type": "rawKeyDown",
+        "modifiers": modifiers,
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+    }
+    if commands:
+        down_params["commands"] = commands
+    up_params: dict[str, Any] = {
+        "type": "keyUp",
+        "modifiers": modifiers,
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+    }
+    driver.execute_cdp_cmd("Input.dispatchKeyEvent", down_params)
+    driver.execute_cdp_cmd("Input.dispatchKeyEvent", up_params)
+
+
+def _focus_and_click_textbox_via_cdp(driver, tb=None) -> str:
+    """Scrolls caption editor to center, clicks its coordinates via CDP, and returns current text."""
+    rect_info = None
+    try:
+        rect_info = driver.execute_script(f"""
+            {_FIND_CAPTION_TEXTBOX_JS}
+            const target = arguments[0] || tb;
+            if (!target) return null;
+            target.scrollIntoView({{block: 'center', inline: 'nearest'}});
+            target.focus();
+            const r = target.getBoundingClientRect();
+            const txt = (target.innerText !== undefined ? target.innerText : target.textContent) || '';
+            return {{x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height, text: txt}};
+        """, tb)
     except Exception:
-        ActionChains(driver).move_to_element(target_btn).pause(0.05).click().perform()
+        rect_info = None
 
-    time.sleep(0.5)
+    clicked = False
+    if isinstance(rect_info, dict) and (rect_info.get("w") or 0) > 0:
+        cx, cy = float(rect_info["x"]), float(rect_info["y"])
+        try:
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            clicked = True
+        except Exception:
+            clicked = False
 
-    # 3. Locate stealth file input and send file path directly
-    stealth_el = None
+    if not clicked and tb is not None:
+        try:
+            ActionChains(driver).move_to_element(tb).click().pause(0.15).perform()
+        except Exception:
+            try:
+                tb.click()
+            except Exception:
+                pass
+
+    if isinstance(rect_info, dict) and isinstance(rect_info.get("text"), str):
+        return rect_info["text"]
+    return ""
+
+
+def _clear_textbox_via_cdp(driver, tb=None) -> None:
+    """Clears caption editor content cleanly via CDP SelectAll + Backspace without execCommand."""
+    _focus_and_click_textbox_via_cdp(driver, tb)
+    time.sleep(0.15)
+    modifiers = 4 if sys.platform == "darwin" else 2
     try:
-        stealth_el = driver.find_element(By.ID, "meta_stealth_file_input")
+        _send_cdp_key(driver, "a", "KeyA", 65, modifiers=modifiers, commands=["selectAll"])
+        time.sleep(0.08)
+        _send_cdp_key(driver, "Backspace", "Backspace", 8)
+        time.sleep(0.2)
+    except Exception as e:
+        log(f"[Meta Step 3] CDP clear fallback warning: {e}")
+
+
+def _dismiss_autocomplete_and_commit_caption(driver) -> None:
+    """Dismisses hashtag autocomplete popup and blurs textbox onto neutral heading so Lexical commits."""
+    try:
+        _send_cdp_key(driver, "Escape", "Escape", 27)
+        time.sleep(0.15)
+    except Exception:
+        try:
+            ActionChains(driver).send_keys(Keys.ESCAPE).pause(0.15).perform()
+        except Exception:
+            pass
+    try:
+        driver.execute_script(f"""
+            const escEvt = new KeyboardEvent('keydown', {{ key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }});
+            document.dispatchEvent(escEvt);
+            {_FIND_CAPTION_TEXTBOX_JS}
+            if (tb) {{
+                tb.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                tb.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                tb.blur();
+            }}
+            if (document.activeElement && typeof document.activeElement.blur === 'function') {{
+                document.activeElement.blur();
+            }}
+            const headings = Array.from(document.querySelectorAll('span, div, h1, h2, h3, [role="heading"]'));
+            const neutral = headings.find(h => {{
+                const t = (h.innerText || '').trim().toLowerCase();
+                return h.offsetParent !== null && (t === 'reel details' || t.startsWith('รายละเอียด') || t === 'description' || t === 'post details');
+            }});
+            if (neutral) {{
+                neutral.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true }}));
+                neutral.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true }}));
+                neutral.click();
+            }}
+        """)
     except Exception:
         pass
 
-    if stealth_el:
-        stealth_el.send_keys(video_path)
-        log(f"[Meta Step 2] ✅ ส่งไฟล์วิดีโอเข้า Input สำเร็จแบบเงียบ (ไม่แย่งโฟกัสหน้าจอ)")
-    else:
-        log("[Meta Step 2] ⚠️ ไม่พบ stealth input -> ลอง fallback ผ่าน Dialog...")
-        upload_macos_file_dialog_fast(video_path, port=9222)
 
-    # 4. Loop check: poll until video is received / upload is recognized
-    upload_started = fast_poll(driver, '''
-        const hasVideo = !!document.querySelector('video, div[role="progressbar"], div[class*="thumbnail" i], div[class*="preview" i]');
-        const shareActive = !!Array.from(document.querySelectorAll('div[role="button"], button')).find(b => b.innerText && b.innerText.trim().startsWith('Share') && b.getAttribute('aria-disabled') !== 'true');
-        return hasVideo || shareActive;
-    ''', timeout=25.0, poll_interval=0.25)
-
-    if upload_started:
-        log(f"[Meta Step 2] ✅ อัปโหลดวิดีโอเข้าระบบเรียบร้อย: {os.path.basename(video_path)}")
-    else:
-        log(f"[Meta Step 2] ✅ ส่งคำสั่งเลือกไฟล์วิดีโอเรียบร้อย: {os.path.basename(video_path)}")
-    return True
-
-def step_3_insert_caption(driver, caption: str) -> bool:
-    """Step 3: Poll for Description box, insert Caption, and loop verify value. Retries if not present."""
+def step_3_insert_caption(driver, caption: str, allow_empty: bool = False) -> bool:
+    """Step 3: Scroll Description box into center, insert real Caption safely, commit Lexical state, and verify exact match."""
     if not caption or not str(caption).strip():
-        log("[Meta Step 3] ไม่มีข้อความ Caption ข้ามขั้นตอนนี้")
-        return True
+        if allow_empty:
+            log("[Meta Step 3] ไม่มีข้อความ Caption (allow_empty=True) ข้ามขั้นตอนนี้")
+            return True
+        raise ValueError("ไม่มีข้อความ Caption — ยกเลิกการโพสต์เพื่อป้องกันคลิปไม่มีแคปชั่น")
 
     caption_clean = str(caption).strip()
     log(f"[Meta Step 3] กำลังรอช่องข้อความ Description เพื่อวาง Caption ({len(caption_clean)} ตัวอักษร)...")
-    
-    # Loop check: locate textbox
-    tb = fast_poll(driver, '''
-        return document.querySelector('div[role="textbox"][contenteditable="true"]');
-    ''', timeout=15.0, poll_interval=0.2)
 
-    if not tb:
+    # Strict guard: ensure Customise switch is NEVER turned on
+    _ensure_customise_switch_off(driver)
+
+    # Loop check: locate visible textbox
+    tb_ready = fast_poll(driver, f"""
+        {_FIND_CAPTION_TEXTBOX_JS}
+        return tb;
+    """, timeout=15.0, poll_interval=0.2)
+
+    if not tb_ready:
         raise RuntimeError("ไม่พบกล่องข้อความ Description บนหน้าจอ")
 
-    max_paste_attempts = 3
-    for attempt in range(1, max_paste_attempts + 1):
-        # 1. Check if already properly filled
-        existing_text = driver.execute_script('''
-            const tb = document.querySelector('div[role="textbox"][contenteditable="true"]');
-            return tb ? (tb.innerText || tb.textContent || '').trim() : '';
-        ''')
-        if existing_text and len(existing_text) > 0:
-            log(f"[Meta Step 3] ✅ ตรวจสอบพบข้อความใน Description เรียบร้อย ({len(existing_text)} ตัวอักษร)")
+    tb = _scroll_and_find_textbox(driver)
+    if not tb:
+        raise RuntimeError("ไม่พบกล่องข้อความ Description ที่มองเห็นได้บนหน้าจอ")
+
+    # Check if exact expected caption is already present
+    pre_ver = _verify_caption_in_dom(driver, caption_clean)
+    if pre_ver.get("ok"):
+        _dismiss_autocomplete_and_commit_caption(driver)
+        time.sleep(0.5)
+        post_ver = _verify_caption_in_dom(driver, caption_clean)
+        if post_ver.get("ok"):
+            log(f"[Meta Step 3] ✅ ตรวจสอบพบข้อความ Caption ตรงกันเรียบร้อย ({post_ver.get('len')} ตัวอักษร)")
             return True
+
+    max_paste_attempts = 3
+    last_reason = ""
+
+    for attempt in range(1, max_paste_attempts + 1):
+        _ensure_customise_switch_off(driver)
+        tb = _scroll_and_find_textbox(driver)
+        if not tb:
+            raise RuntimeError("กล่องข้อความ Description หายไปจากหน้าจอระหว่างวาง Caption")
 
         log(f"[Meta Step 3] 📝 กำลังวางข้อความ Description (ครั้งที่ {attempt}/{max_paste_attempts})...")
 
-        # 2. Try JavaScript insertion (ClipboardEvent + execCommand)
-        driver.execute_script('''
-            const tb = document.querySelector('div[role="textbox"][contenteditable="true"]');
-            if (tb) {
-                tb.focus();
-                try {
+        # Put caption on macOS clipboard with UTF-8 locale
+        if sys.platform == "darwin":
+            try:
+                env = dict(os.environ)
+                env["LANG"] = "en_US.UTF-8"
+                env["LC_ALL"] = "en_US.UTF-8"
+                env["LC_CTYPE"] = "UTF-8"
+                p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE, env=env)
+                p.communicate(input=caption_clean.encode("utf-8"))
+            except Exception as pb_err:
+                log(f"[Meta Step 3] pbcopy warning: {pb_err}")
+
+        current_txt = _focus_and_click_textbox_via_cdp(driver, tb)
+        if current_txt.strip():
+            _clear_textbox_via_cdp(driver, tb)
+
+        # Method A (Primary — Native CDP Paste on macOS)
+        if sys.platform == "darwin":
+            try:
+                _send_cdp_key(driver, "v", "KeyV", 86, modifiers=4, commands=["paste"])
+                time.sleep(0.8)
+            except Exception as cdp_paste_err:
+                log(f"[Meta Step 3] ⚠️ Method A (Native CDP paste) error: {cdp_paste_err}")
+
+        ver_a = _verify_caption_in_dom(driver, caption_clean)
+
+        # Method B (Fallback 1 — Synthetic ClipboardEvent paste)
+        if not ver_a.get("ok"):
+            log(f"[Meta Step 3] ⚙️ Method A ยังไม่ผ่าน ({ver_a.get('reason')}) -> ลอง Method B (ClipboardEvent)...")
+            cur_b = _focus_and_click_textbox_via_cdp(driver, tb)
+            if cur_b.strip():
+                _clear_textbox_via_cdp(driver, tb)
+            try:
+                driver.execute_script(f"""
+                    {_FIND_CAPTION_TEXTBOX_JS}
+                    const target = arguments[1] || tb;
+                    if (!target) return false;
+                    target.focus();
                     const dt = new DataTransfer();
                     dt.setData('text/plain', arguments[0]);
-                    const pasteEvt = new ClipboardEvent('paste', {
+                    const evt = new ClipboardEvent('paste', {{
+                        clipboardData: dt,
                         bubbles: true,
                         cancelable: true,
-                        clipboardData: dt
-                    });
-                    tb.dispatchEvent(pasteEvt);
-                } catch (e) {}
+                    }});
+                    return target.dispatchEvent(evt);
+                """, caption_clean, tb)
+                time.sleep(0.8)
+            except Exception as clip_err:
+                log(f"[Meta Step 3] Method B error: {clip_err}")
 
-                if (!tb.innerText || !tb.innerText.trim()) {
-                    const sel = window.getSelection();
-                    const range = document.createRange();
-                    range.selectNodeContents(tb);
-                    sel.removeAllRanges();
-                    sel.addRange(range);
-                    document.execCommand('delete', false, null);
-                    document.execCommand('insertText', false, arguments[0]);
-                }
+            ver_b = _verify_caption_in_dom(driver, caption_clean)
+        else:
+            ver_b = ver_a
 
-                tb.dispatchEvent(new Event('input', { bubbles: true }));
-                tb.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-        ''', caption_clean)
+        # Method C (Fallback 2 — CDP Input.insertText)
+        if not ver_b.get("ok"):
+            log(f"[Meta Step 3] ⚙️ Method B ยังไม่ผ่าน ({ver_b.get('reason')}) -> ลอง Method C (CDP Input.insertText)...")
+            cur_c = _focus_and_click_textbox_via_cdp(driver, tb)
+            if cur_c.strip():
+                _clear_textbox_via_cdp(driver, tb)
+            try:
+                driver.execute_cdp_cmd("Input.insertText", {"text": caption_clean})
+                time.sleep(0.5)
+            except Exception as cdp_err:
+                log(f"[Meta Step 3] Method C (CDP Input.insertText) error: {cdp_err}")
 
-        # 3. Quick poll check if JS insertion worked
-        verified = fast_poll(driver, '''
-            const tb = document.querySelector('div[role="textbox"][contenteditable="true"]');
-            return tb && (tb.innerText || tb.textContent || '').trim().length > 0;
-        ''', timeout=2.0, poll_interval=0.2)
+        # Dismiss hashtag autocomplete & blur onto neutral heading so Lexical commits
+        _dismiss_autocomplete_and_commit_caption(driver)
 
-        if verified:
-            log(f"[Meta Step 3] ✅ ตรวจสอบยืนยันข้อความ Caption ใน Description สำเร็จ ({len(caption_clean)} ตัวอักษร)")
+        # Wait 1.0s settle delay and verify caption strictly matches expected_caption
+        time.sleep(1.0)
+        ver = _verify_caption_in_dom(driver, caption_clean)
+        last_reason = ver.get("reason", "unknown")
+        if ver.get("ok"):
+            log(f"[Meta Step 3] ✅ ยืนยัน Caption จริงใน Lexical/DOM สำเร็จหลัง Blur ({ver.get('len')}/{ver.get('expected_len')} ตัวอักษร)")
             return True
 
-        # 4. Fallback if still empty: Click textbox and use ActionChains + Clipboard paste
-        log(f"[Meta Step 3] ⚠️ ตรวจสอบแล้วยังไม่พบข้อความในช่อง Description (ครั้งที่ {attempt}) -> กำลังลองใช้วิธี Fallback วางด้วย Clipboard...")
-        try:
-            # Set macOS clipboard
-            if sys.platform == "darwin":
-                p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
-                p.communicate(input=caption_clean.encode('utf-8'))
-            
-            # Click and paste via keyboard
-            ActionChains(driver).move_to_element(tb).click().pause(0.2).key_down(Keys.COMMAND).send_keys('v').key_up(Keys.COMMAND).pause(0.3).perform()
-        except Exception as paste_err:
-            log(f"[Meta Step 3] ActionChains paste fallback error: {paste_err}")
+        log(f"[Meta Step 3] ⚠️ Recheck หลัง Blur ครั้งที่ {attempt} ยังไม่ผ่าน ({last_reason})")
 
-        # 5. Check again for this attempt
-        time.sleep(0.5)
-        check_text = driver.execute_script('''
-            const tb = document.querySelector('div[role="textbox"][contenteditable="true"]');
-            return tb ? (tb.innerText || tb.textContent || '').trim() : '';
-        ''')
-        if check_text and len(check_text) > 0:
-            log(f"[Meta Step 3] ✅ ตรวจสอบยืนยันข้อความ Caption สำเร็จหลังวางใหม่ ({len(check_text)} ตัวอักษร)")
-            return True
+    raise RuntimeError(f"ไม่สามารถยืนยันข้อความ Caption จริงในกล่อง Description ได้หลังพยายาม {max_paste_attempts} ครั้ง ({last_reason})")
 
-    # Final assertion
-    final_text = driver.execute_script('''
-        const tb = document.querySelector('div[role="textbox"][contenteditable="true"]');
-        return tb ? (tb.innerText || tb.textContent || '').trim() : '';
-    ''')
-    if not final_text:
-        raise RuntimeError(f"ไม่สามารถยืนยันข้อความ Caption ในกล่อง Description ได้หลังพยายามวาง {max_paste_attempts} ครั้ง")
 
-    log(f"[Meta Step 3] ✅ วางข้อความ Description และยืนยันผลสำเร็จ")
-    return True
+_IS_ON_SHARE_SCREEN_JS = """
+const dateInp = document.querySelector('input[placeholder="dd/mm/yyyy"]');
+if (dateInp && dateInp.offsetParent !== null) return true;
+return !!Array.from(document.querySelectorAll('div, span, label, [role="radio"], h1, h2, h3, [role="heading"]')).find(el => {
+    if (el.offsetParent === null) return false;
+    if (el.closest('nav, [role="tablist"], [role="listitem"]')) return false;
+    const txt = (el.innerText || '').trim().toLowerCase();
+    if (!txt || txt.length > 60) return false;
+    return (
+        txt === 'scheduling options' ||
+        txt === 'ตัวเลือกการกำหนดเวลา' ||
+        txt === 'share now' ||
+        txt === 'แชร์เลย' ||
+        txt === 'schedule for later' ||
+        txt === 'กำหนดเวลาในภายหลัง'
+    );
+});
+"""
 
-def step_4_click_share_tab(driver, timeout: float = 420.0) -> bool:
-    """Step 4: Poll until 'Share' tab is enabled, click, and poll verify Step 3 screen."""
-    log(f"[Meta Step 4] กำลังตรวจสอบสถานะความพร้อมของแท็บ 'Share' (Timeout {timeout:.0f}s)...")
+
+def step_4_click_share_tab(
+    driver,
+    timeout: float = 90.0,
+    expected_caption: str = "",
+    stall_timeout: float = 45.0,
+) -> bool:
+    """Step 4: Poll until 'Share' tab is enabled, recheck caption BEFORE leaving Create, click, and poll verify Step 3 screen."""
+    log(f"[Meta Step 4] กำลังตรวจสอบสถานะความพร้อมของแท็บ 'Share' (Timeout {timeout:.0f}s, Stall {stall_timeout:.0f}s)...")
     start_time = time.time()
     last_log_time = 0.0
+    last_upload_text: Optional[str] = None
+    last_change_time = start_time
     share_clicked = False
+    caption_rechecked = False
+
+    def _recheck_caption_before_share():
+        nonlocal caption_rechecked
+        if caption_rechecked:
+            return
+        _ensure_customise_switch_off(driver)
+        if not expected_caption or not str(expected_caption).strip():
+            caption_rechecked = True
+            return
+        # Check only if Description textbox is visible on current Create screen
+        ver = _verify_caption_in_dom(driver, expected_caption)
+        if ver.get("reason") == "textbox_not_found":
+            caption_rechecked = True
+            return
+        if not ver.get("ok"):
+            log(f"[Meta Step 4] ⚠️ Pre-Share Recheck พบว่า Caption หายหรือไม่ตรง ({ver.get('reason')}) -> กำลังวาง Caption ใหม่อัตโนมัติ...")
+            step_3_insert_caption(driver, expected_caption)
+            ver2 = _verify_caption_in_dom(driver, expected_caption)
+            if not ver2.get("ok"):
+                raise RuntimeError(f"Caption Verification Failed ก่อนเข้าหน้า Share: {ver2.get('reason')}")
+            log(f"[Meta Step 4] ✅ กู้คืนและยืนยัน Caption ก่อนกด Share สำเร็จ ({ver2.get('len')} ตัวอักษร)")
+        else:
+            log(f"[Meta Step 4] ✅ Pre-Share Recheck ยืนยัน Caption ยังอยู่ครบถ้วน ({ver.get('len')} ตัวอักษร)")
+        caption_rechecked = True
 
     while time.time() - start_time < timeout:
         if is_meta_stopped():
             raise RuntimeError("🛑 Force Stop: ผู้ใช้สั่งหยุดการทำงาน")
 
         # 1. Check if already on Step 3 (Share screen)
-        already_on_step3 = driver.execute_script('''
-            return !!Array.from(document.querySelectorAll('div, span, [role="radio"]')).find(el => {
-                const txt = (el.innerText || '').trim().toLowerCase();
-                return txt === 'scheduling options' || txt === 'share now' || txt.includes('schedule') || txt.includes('กำหนดเวลา') || txt.includes('แชร์เลย');
-            });
-        ''')
+        already_on_step3 = driver.execute_script(_IS_ON_SHARE_SCREEN_JS)
         if already_on_step3:
             log("[Meta Step 4] ✅ ตรวจพบหน้า Step 3 (Share Screen) พร้อมใช้งานแล้ว")
             share_clicked = True
@@ -594,6 +1445,7 @@ def step_4_click_share_tab(driver, timeout: float = 420.0) -> bool:
         ''')
 
         if res and res.get("enabled"):
+            _recheck_caption_before_share()
             log("[Meta Step 4] แท็บ Share เปิดใช้งานแล้ว! กำลังคลิกเข้าสู่หน้า Share...")
             try:
                 driver.execute_script('''
@@ -611,15 +1463,68 @@ def step_4_click_share_tab(driver, timeout: float = 420.0) -> bool:
             break
 
         now = time.time()
+        cur_text = (res.get("uploadText") or "").strip() if isinstance(res, dict) else ""
+        if cur_text != last_upload_text:
+            last_upload_text = cur_text
+            last_change_time = now
+        if (now - last_change_time) >= stall_timeout:
+            raise RuntimeError(f"แท็บ Share ค้างไม่พร้อมใช้งานเกิน {stall_timeout:.0f} วินาที ({cur_text or 'disabled'}) — สั่งรีเฟรชเริ่มใหม่")
+
         if now - last_log_time >= 5.0:
             last_log_time = now
             elapsed = now - start_time
-            info = f" ({res.get('uploadText')})" if res and res.get('uploadText') else ""
+            info = f" ({cur_text})" if cur_text else ""
             log(f"[Meta Step 4] ⏳ กำลังรอวิดีโออัปโหลดและแท็บ 'Share' เปิดใช้งาน{info} ({elapsed:.1f}s / {timeout:.0f}s)...")
 
         time.sleep(0.5)
 
+    if share_clicked:
+        on_step3_quick = fast_poll(driver, _IS_ON_SHARE_SCREEN_JS, timeout=5.0, poll_interval=0.2)
+        if not on_step3_quick:
+            log("[Meta Step 4] ⚠️ คลิก Share แล้วหน้า Step 3 ยังไม่แสดง -> ลองคลิก Share ด้วย ActionChains...")
+            share_el = driver.execute_script('''
+                const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
+                return allBtns.find(b => {
+                    const txt = (b.innerText || '').trim().toLowerCase();
+                    const isShare = txt.startsWith('share') || txt.startsWith('แชร์');
+                    return isShare && b.getBoundingClientRect().y < 120 && b.getAttribute('aria-disabled') !== 'true';
+                }) || null;
+            ''')
+            if share_el:
+                try:
+                    ActionChains(driver).move_to_element(share_el).pause(0.1).click().perform()
+                except Exception:
+                    try:
+                        driver.execute_script("arguments[0].click();", share_el)
+                    except Exception:
+                        pass
+                on_step3_quick = fast_poll(driver, _IS_ON_SHARE_SCREEN_JS, timeout=3.0, poll_interval=0.2)
+
+            if not on_step3_quick:
+                for next_idx in range(2):
+                    next_btn = driver.execute_script('''
+                        const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
+                        return allBtns.find(b => {
+                            const txt = (b.innerText || '').trim().toLowerCase();
+                            const isNext = txt === 'next' || txt.startsWith('next') || txt === 'ถัดไป' || txt.startsWith('ถัดไป');
+                            return isNext && b.getAttribute('aria-disabled') !== 'true' && b.offsetParent !== null;
+                        }) || null;
+                    ''')
+                    if not next_btn:
+                        break
+                    log(f"[Meta Step 4] ⚙️ ลองกดปุ่ม Next เข้าสู่หน้า Share (ครั้งที่ {next_idx + 1}/2)...")
+                    try:
+                        ActionChains(driver).move_to_element(next_btn).pause(0.1).click().perform()
+                    except Exception:
+                        try:
+                            driver.execute_script("arguments[0].click();", next_btn)
+                        except Exception:
+                            pass
+                    if fast_poll(driver, _IS_ON_SHARE_SCREEN_JS, timeout=3.0, poll_interval=0.2):
+                        break
+
     if not share_clicked:
+        _recheck_caption_before_share()
         log("[Meta Step 4] แท็บ Share ด้านบนยังไม่พร้อม ลองกดปุ่ม Next...")
         step1_next = fast_poll(driver, '''
             const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
@@ -636,12 +1541,7 @@ def step_4_click_share_tab(driver, timeout: float = 420.0) -> bool:
                 driver.execute_script("arguments[0].click();", step1_next)
 
     # Loop check: verify Step 3 screen is active
-    on_step3 = fast_poll(driver, '''
-        return !!Array.from(document.querySelectorAll('div, span, [role="radio"]')).find(el => {
-            const txt = (el.innerText || '').trim().toLowerCase();
-            return txt === 'scheduling options' || txt === 'share now' || txt.includes('schedule') || txt.includes('กำหนดเวลา') || txt.includes('แชร์เลย');
-        });
-    ''', timeout=15.0, poll_interval=0.2)
+    on_step3 = fast_poll(driver, _IS_ON_SHARE_SCREEN_JS, timeout=8.0, poll_interval=0.2)
 
     if not on_step3:
         raise RuntimeError("ไม่สามารถเข้าสู่หน้า Step 3 (Share Screen) ได้")
@@ -726,15 +1626,21 @@ def detect_schedule_platforms(driver) -> dict[str, Any]:
             "platforms": [{"idx": i, "platform": "facebook" if i == 0 else "instagram"} for i in range(d_len)]
         }
 
-def wait_for_schedule_option_ready(driver, timeout: float = 60.0) -> bool:
+def wait_for_schedule_option_ready(
+    driver,
+    timeout: float = 120.0,
+    not_found_timeout: float = 35.0,
+) -> bool:
     """Checks whether 'Schedule for later' (or 'Schedule') option is ready and clickable.
     If the video is still uploading or processing, Facebook keeps this option disabled.
     Polls continuously until the option becomes enabled, clicks it, and confirms the date input appears.
-    Timeout defaults to 60.0 seconds as requested by the user.
+    Fails fast after `not_found_timeout` if the Schedule option never renders on screen.
     """
-    log(f"[Meta Step 5] ⏳ กำลังตรวจสอบความพร้อมของตัวเลือก 'Schedule for later' (Timeout {timeout:.0f}s)...")
+    log(f"[Meta Step 5] ⏳ กำลังตรวจสอบความพร้อมของตัวเลือก 'Schedule for later' (Timeout {timeout:.0f}s, Not-found {not_found_timeout:.0f}s)...")
     start_time = time.time()
     last_log_time = 0.0
+    not_found_since: Optional[float] = None
+    reclick_tried: bool = False
 
     while time.time() - start_time < timeout:
         if is_meta_stopped():
@@ -861,6 +1767,31 @@ def wait_for_schedule_option_ready(driver, timeout: float = 60.0) -> bool:
         upload_info = res.get("uploadText", "") if isinstance(res, dict) else ""
         opt_text = res.get("text", "Schedule for later") if isinstance(res, dict) else "Schedule for later"
 
+        now = time.time()
+        if status == "not_found":
+            if not_found_since is None:
+                not_found_since = now
+            not_found_elapsed = now - not_found_since
+            if not reclick_tried and not_found_elapsed >= 12.0:
+                reclick_tried = True
+                log("[Meta Step 5] ⚠️ ยังไม่พบ 'Schedule for later' หลัง 12s -> ลองคลิกแท็บ 'Share' ด้านบนซ้ำ...")
+                try:
+                    driver.execute_script('''
+                        const allBtns = Array.from(document.querySelectorAll('div[role="button"], button'));
+                        const shareBtn = allBtns.find(b => {
+                            const txt = (b.innerText || '').trim().toLowerCase();
+                            const isShare = txt.startsWith('share') || txt.startsWith('แชร์');
+                            return isShare && b.getBoundingClientRect().y < 120 && b.getAttribute('aria-disabled') !== 'true';
+                        });
+                        if (shareBtn) shareBtn.click();
+                    ''')
+                except Exception:
+                    pass
+            if not_found_elapsed >= not_found_timeout:
+                raise RuntimeError(f"ไม่พบตัวเลือก 'Schedule for later' บนหน้าจอเกิน {not_found_timeout:.0f} วินาที (อาจยังไม่ได้อยู่หน้า Share) — สั่งรีเฟรชเริ่มใหม่")
+        else:
+            not_found_since = None
+
         # Case 1: Date input already ready!
         if status == "date_input_ready":
             log("[Meta Step 5] ✅ ช่องตั้งเวลา (Date & Time) พร้อมใช้งานแล้ว")
@@ -917,7 +1848,6 @@ def wait_for_schedule_option_ready(driver, timeout: float = 60.0) -> bool:
                 log(f"[Meta Step 5] ⏳ คลิก '{opt_text}' แล้ว แต่ช่องใส่วันที่ยังไม่ปรากฏ กำลังตรวจสอบซ้ำ...")
 
         # Case 3: Option exists but disabled (waiting for upload to complete)
-        now = time.time()
         elapsed = now - start_time
         if now - last_log_time >= 4.0:
             last_log_time = now
@@ -940,8 +1870,8 @@ def step_5_set_schedule(driver, scheduled_dt_str: str) -> bool:
     Specifically checks if an Instagram schedule box exists; if not, skips Instagram and proceeds to Schedule submit."""
     log("[Meta Step 5] กำลังรอตัวเลือก 'Schedule for later' พร้อมใช้งาน...")
     
-    # 1. Wait for "Schedule for later" / "Schedule" to be enabled and click it (Timeout 300 seconds)
-    wait_for_schedule_option_ready(driver, timeout=300.0)
+    # 1. Wait for "Schedule for later" / "Schedule" to be enabled and click it (Timeout 120s, Not-found 35s)
+    wait_for_schedule_option_ready(driver, timeout=120.0, not_found_timeout=35.0)
 
     if scheduled_dt_str:
         try:
@@ -1471,18 +2401,25 @@ def _real_step_6_submit_schedule(driver) -> bool:
     """Step 6: Poll for final Schedule submit button (distinguished from Radio and Nav Header) and click."""
     log("[Meta Step 6] กำลังตรวจจับปุ่มกดยืนยัน Schedule (ตัดตัวเลือก Radio และแท็บด้านบนออก)...")
 
-    # Ensure any lingering overlays or active input focus are settled
+    # Ensure any lingering overlays or active input focus are settled and spinbuttons commit cleanly
     try:
         driver.execute_script('''
-            const escEvt = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true });
+            const escEvt = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true });
             document.dispatchEvent(escEvt);
+            if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                document.activeElement.blur();
+            }
             const dialog = document.querySelector('[role="dialog"]') || document.body;
-            const heading = dialog.querySelector('h1, h2, h3, [role="heading"]') || dialog;
+            const schedHeading = Array.from(dialog.querySelectorAll('h1, h2, h3, [role="heading"], span, div')).find(el => {
+                const t = (el.innerText || '').trim().toLowerCase();
+                return el.offsetParent !== null && (t === 'scheduling options' || t === 'ตัวเลือกการกำหนดเวลา');
+            });
+            const heading = schedHeading || dialog.querySelector('h1, h2, h3, [role="heading"]') || dialog;
             heading.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
         ''')
     except Exception:
         pass
-    time.sleep(0.3)
+    time.sleep(0.4)
 
     sched_submit_el = fast_poll(driver, '''
         const allBtns = Array.from(document.querySelectorAll('button, div[role="button"]'));
@@ -1616,31 +2553,133 @@ def _real_step_6_submit_schedule(driver) -> bool:
     log("[Meta Step 6] ✅ กดปุ่ม Schedule ยืนยันเรียบร้อยแล้ว (กำลังรอการบันทึกข้อมูลโพสต์)...")
     time.sleep(3.0)
 
-    # Poll for navigation away from composer, or click 'Done' in Reel scheduled popup
+    # Poll for navigation away from composer, Done popup, confirmation modal, or Meta errors.
+    # NEVER call driver.get() or refresh while saving.
     confirmed = False
+    confirmed_modal_clicked = False
+    error_keywords = ("couldn't", "unable", "something went wrong", "error", "failed", "ไม่สามารถ", "เกิดข้อผิดพลาด")
+    unsaved_keywords = ("leave page", "discard", "unsaved", "ละทิ้ง")
+    confirm_keywords = ("confirm", "schedule", "continue", "publish", "ยืนยัน", "กำหนดเวลา")
+    confirm_btn_labels = ("confirm", "schedule", "continue", "save", "ยืนยัน", "กำหนดเวลา")
+    stay_btn_labels = ("stay", "cancel", "keep editing", "อยู่ต่อ")
+
     for _ in range(40):
+        if is_meta_stopped():
+            raise RuntimeError("🛑 Force Stop: ผู้ใช้สั่งหยุดการทำงาน")
+
+        raw_url = getattr(driver, "current_url", "")
+        curr_href = raw_url.lower() if isinstance(raw_url, str) else ""
+        if curr_href and (
+            any(k in curr_href for k in ("planner", "posts", "content_calendar"))
+            or "reels_composer" not in curr_href
+        ):
+            confirmed = True
+            break
+
+        modal_state = None
         try:
-            done_clicked = driver.execute_script('''
+            modal_state = driver.execute_script('''
                 const btns = Array.from(document.querySelectorAll('div[role="button"], button'));
                 const doneBtn = btns.find(b => {
                     const t = (b.innerText || '').trim().toLowerCase();
-                    return (t === 'done' || t === 'เรียบร้อย' || t === 'เสร็จสิ้น') && b.offsetWidth > 0;
+                    return (t === 'done' || t === 'เรียบร้อย' || t === 'เสร็จสิ้น')
+                        && b.offsetWidth > 0
+                        && b.getAttribute('aria-disabled') !== 'true'
+                        && !b.disabled;
                 });
                 if (doneBtn) {
                     doneBtn.click();
-                    return true;
+                    return { action: 'done_clicked' };
                 }
-                return false;
+
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'))
+                    .filter(d => d.offsetParent !== null && d.getBoundingClientRect().width > 50);
+                // Inspect top-most modal that is not the full Share-step composer container itself
+                for (let i = dialogs.length - 1; i >= 0; i--) {
+                    const dlg = dialogs[i];
+                    const txt = (dlg.innerText || '').trim();
+                    const low = txt.toLowerCase();
+                    if (!txt) continue;
+                    if (low.includes('scheduling options') && (low.includes('share now') || low.includes('save as draft'))) {
+                        continue;
+                    }
+                    const dBtns = Array.from(dlg.querySelectorAll('button, div[role="button"]')).map(b => ({
+                        text: (b.innerText || b.getAttribute('aria-label') || '').trim(),
+                        disabled: b.getAttribute('aria-disabled') === 'true' || !!b.disabled
+                    })).filter(b => b.text);
+                    return { action: 'modal', text: txt, buttons: dBtns };
+                }
+                return null;
             ''')
-            if done_clicked:
+        except Exception as poll_err:
+            if "Force Stop" in str(poll_err):
+                raise
+            modal_state = None
+
+        if isinstance(modal_state, dict):
+            action = modal_state.get("action")
+            if action == "done_clicked":
                 log("[Meta Step 6] ✅ ตรวจพบและคลิกปุ่ม Done (Reel scheduled) สำเร็จ")
                 time.sleep(2.0)
                 confirmed = True
                 break
-        except Exception:
-            pass
-        curr_href = (driver.current_url or "").lower()
-        if any(k in curr_href for k in ['planner', 'posts', 'content_calendar']) or 'reels_composer' not in curr_href:
+
+            if action == "modal":
+                dialog_text = str(modal_state.get("text") or "").strip()
+                dialog_low = dialog_text.lower()
+                buttons = modal_state.get("buttons") or []
+
+                if any(kw in dialog_low for kw in error_keywords):
+                    _save_step6_screenshot(driver, "error_dialog")
+                    raise RuntimeError(f"Meta แจ้งข้อผิดพลาดหลังกด Schedule: {dialog_text[:200]}")
+
+                if any(kw in dialog_low for kw in unsaved_keywords):
+                    stay_clicked = driver.execute_script('''
+                        const labels = arguments[0];
+                        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+                        for (let i = dialogs.length - 1; i >= 0; i--) {
+                            const b = Array.from(dialogs[i].querySelectorAll('button, div[role="button"]')).find(el => {
+                                const t = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                                return labels.includes(t) && el.getAttribute('aria-disabled') !== 'true' && !el.disabled;
+                            });
+                            if (b) { b.click(); return b.innerText || 'stay'; }
+                        }
+                        return null;
+                    ''', list(stay_btn_labels))
+                    log(f"[Meta Step 6] ⚠️ ตรวจพบหน้าต่างเตือนออกหน้าจอระหว่างบันทึก -> กดปุ่มอยู่ต่อ ({stay_clicked})")
+                    time.sleep(0.8)
+                    continue
+
+                if not confirmed_modal_clicked and any(kw in dialog_low for kw in confirm_keywords):
+                    has_match = any(
+                        (b.get("text") or "").strip().lower() in confirm_btn_labels and not b.get("disabled")
+                        for b in buttons
+                    )
+                    if has_match:
+                        clicked_label = driver.execute_script('''
+                            const labels = arguments[0];
+                            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+                            for (let i = dialogs.length - 1; i >= 0; i--) {
+                                const b = Array.from(dialogs[i].querySelectorAll('button, div[role="button"]')).find(el => {
+                                    const t = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                                    return labels.includes(t) && el.getAttribute('aria-disabled') !== 'true' && !el.disabled;
+                                });
+                                if (b) { b.click(); return (b.innerText || '').trim(); }
+                            }
+                            return null;
+                        ''', list(confirm_btn_labels))
+                        if clicked_label:
+                            log(f"[Meta Step 6] ✅ คลิกปุ่มยืนยัน '{clicked_label}' ในหน้าต่าง Confirm สำเร็จ")
+                            confirmed_modal_clicked = True
+                            time.sleep(1.0)
+                            continue
+
+        raw_url_after = getattr(driver, "current_url", "")
+        curr_href_after = raw_url_after.lower() if isinstance(raw_url_after, str) else ""
+        if curr_href_after and (
+            any(k in curr_href_after for k in ("planner", "posts", "content_calendar"))
+            or "reels_composer" not in curr_href_after
+        ):
             confirmed = True
             break
         time.sleep(1.0)
@@ -1868,13 +2907,18 @@ def _post_single_reel_core(
     item_idx: int = 1,
     total_items: int = 1,
     progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
-    attempt: int = 1
+    attempt: int = 1,
+    port: int = 9222
 ) -> bool:
     subfolder_name = item.get("subfolder_name", "")
     video_name = item.get("video_name", "")
     video_path = item.get("video_path", "")
-    caption = item.get("caption", "")
+    caption = resolve_item_caption(item)
+    allow_empty = bool(item.get("allow_empty_caption", False))
     scheduled_dt_str = item.get("scheduled_datetime", "")
+
+    if not caption and not allow_empty:
+        raise ValueError(f"ไม่พบข้อความ Caption สำหรับ '{subfolder_name or video_name}' — ยกเลิกก่อนอัปโหลด")
 
     attempt_str = f" (รอบที่ {attempt})" if attempt > 1 else ""
     msg = f"[{item_idx}/{total_items}] กำลังโพสต์: {subfolder_name or video_name}{attempt_str}"
@@ -1890,14 +2934,14 @@ def _post_single_reel_core(
     # Step 1: Open Composer
     step_1_open_composer(driver, composer_url)
 
-    # Step 2: Upload Video
-    step_2_upload_video(driver, video_path)
+    # Step 2: Upload Video and wait for 100% completion + UI settle
+    step_2_upload_video(driver, video_path, port=port)
 
-    # Step 3: Insert Caption
-    step_3_insert_caption(driver, caption)
+    # Step 3: Insert Caption and verify Lexical/DOM match after blur
+    step_3_insert_caption(driver, caption, allow_empty=allow_empty)
 
-    # Step 4: Click Share Tab to reach Step 3
-    step_4_click_share_tab(driver, timeout=420.0)
+    # Step 4: Click Share Tab (with Pre-Share Caption Recheck) to reach Step 3
+    step_4_click_share_tab(driver, timeout=90.0, expected_caption=caption)
 
     # Step 5: Set Schedule Date & Time (Calendar Navigation)
     step_5_set_schedule(driver, scheduled_dt_str)
@@ -1910,7 +2954,7 @@ def _post_single_reel_core(
     # Step 6: Submit Schedule
     step_6_submit_schedule(driver)
 
-    log(f"[Meta Auto Post Script] ✅ สำเร็จการตั้งเวลาโพสต์รายการที่ {item_idx}/{total_items}: {subfolder_name or video_name}")
+    log(f"[Meta Auto Post Script] ✅ สำเร็จการตั้งเวลาโพสต์รายการที่ {item_idx}/{total_items}: {subfolder_name or video_name} (Caption {len((caption or '').strip())} ตัวอักษร)")
     return True
 
 def post_single_reel(
@@ -1919,10 +2963,11 @@ def post_single_reel(
     composer_url: str,
     item_idx: int = 1,
     total_items: int = 1,
-    progress_callback: Optional[Callable[[dict[str, Any]], None]] = None
+    progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+    port: int = 9222
 ) -> bool:
     """Executes single reel post sequence with auto-refresh retry on failure."""
-    max_retries = 2
+    max_retries = 3
     for attempt in range(1, max_retries + 1):
         try:
             return _post_single_reel_core(
@@ -1932,19 +2977,20 @@ def post_single_reel(
                 item_idx=item_idx,
                 total_items=total_items,
                 progress_callback=progress_callback,
-                attempt=attempt
+                attempt=attempt,
+                port=port
             )
         except Exception as ex:
             log(f"[Meta Auto Post Script] ⚠️ Error on attempt {attempt}/{max_retries}: {ex}")
             ex_str = str(ex)
-            # If the error is an unrecoverable navigation/login/URL error, don't blindly retry
-            if any(k in ex_str for k in ["Login", "login", "URL ไม่ถูกต้อง", "ไม่สามารถเปิดลิงก์", "Force Stop"]):
+            # If the error is an unrecoverable navigation/login/URL/missing-caption error, don't blindly retry
+            if any(k in ex_str for k in ["Login", "login", "URL ไม่ถูกต้อง", "ไม่สามารถเปิดลิงก์", "Force Stop", "ไม่มีข้อความ Caption", "ไม่พบข้อความ Caption"]):
                 raise ex
             if attempt < max_retries:
                 log(f"[Meta Auto Post Script] 🔄 Refreshing composer page and restarting flow in 2s...")
                 try:
                     ensure_active_window(driver, target_url=composer_url)
-                    driver.get(composer_url)
+                    _safe_navigate_discarding_unsaved(driver, composer_url)
                     time.sleep(2.0)
                 except Exception:
                     pass
@@ -1957,11 +3003,11 @@ def run_meta_autopost_batch(
     target_url: str = "",
     delay_min: float = 5.0,
     delay_max: float = 15.0,
-    progress_callback: Optional[Callable[[dict[str, Any]], None]] = None
+    progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+    port: Optional[int] = None
 ) -> dict[str, Any]:
-    """Runs a batch of scheduled posts through the fast script engine with random anti-bot delays."""
-    bot = browser_manager.get()
-    driver = bot.driver
+    """Runs a batch of scheduled posts through the fast script engine with per-clip cross-system port locking."""
+    resolved_port = int(port) if port else (getattr(browser_manager, "_current_port", None) or 9222)
     total = len(posts)
 
     composer_url = target_url.strip() if target_url else ""
@@ -1972,7 +3018,7 @@ def run_meta_autopost_batch(
     success_count = 0
     reset_meta_stop()
 
-    log(f"[Meta Auto Post Script Engine] Starting batch of {total} posts on 9222 (Random delay between posts: {delay_min}s - {delay_max}s)...")
+    log(f"[Meta Auto Post Script Engine] Starting batch of {total} posts on port {resolved_port} (Random delay between posts: {delay_min}s - {delay_max}s)...")
 
     for idx, post in enumerate(posts):
         if is_meta_stopped():
@@ -1980,7 +3026,7 @@ def run_meta_autopost_batch(
             errors.append("🛑 การทำงานถูกยกเลิกด้วย Force Stop")
             break
 
-        # Random anti-bot delay before starting next round (from 2nd post onwards)
+        # Random anti-bot delay before starting next round (from 2nd post onwards), outside Chrome lock
         if idx > 0 and (delay_max > 0 or delay_min > 0):
             actual_min = min(float(delay_min), float(delay_max))
             actual_max = max(float(delay_min), float(delay_max))
@@ -2006,16 +3052,56 @@ def run_meta_autopost_batch(
                 break
 
         try:
-            ok = post_single_reel(
-                driver=driver,
-                item=post,
-                composer_url=composer_url,
-                item_idx=idx + 1,
-                total_items=total,
-                progress_callback=progress_callback
-            )
-            if ok:
-                success_count += 1
+            last_wait_log = [0.0]
+
+            def _on_lock_wait(info: dict[str, Any], _idx: int = idx, _last_log: list[float] = last_wait_log) -> None:
+                holder = info.get("holder") or {}
+                holder_name = str(holder.get("name") or "งานอื่น")
+                waited = int(info.get("waited_sec") or 0)
+                wait_msg = f"⏳ รอคิว Chrome พอร์ต {resolved_port} ({holder_name} กำลังใช้งาน, รอแล้ว {waited}s)..."
+                now_mono = time.monotonic()
+                if _last_log[0] == 0.0 or (now_mono - _last_log[0] >= 15.0):
+                    if _last_log[0] > 0.0:
+                        log(f"[Meta Auto Post] {wait_msg}")
+                    _last_log[0] = now_mono
+                if progress_callback:
+                    progress_callback({
+                        "current": _idx,
+                        "total": total,
+                        "percent": int((_idx / max(total, 1)) * 100),
+                        "message": wait_msg,
+                    })
+
+            with chrome_port_lock(
+                resolved_port,
+                job_name=f"Meta Auto Post ({idx + 1}/{total})",
+                base_last_name="Meta Auto Post",
+                lane="scrape",
+                priority=3.0,
+                should_stop=is_meta_stopped,
+                on_wait=_on_lock_wait,
+                log_fn=log,
+            ):
+                bot = browser_manager.get(target_port=resolved_port)
+                if not bot or not bot.driver:
+                    raise RuntimeError(f"ไม่สามารถเชื่อมต่อ Chrome Debug Port ({resolved_port}) ได้")
+                driver = bot.driver
+                try:
+                    block_web_push_notifications(driver, target_url=composer_url)
+                except Exception:
+                    pass
+
+                ok = post_single_reel(
+                    driver=driver,
+                    item=post,
+                    composer_url=composer_url,
+                    item_idx=idx + 1,
+                    total_items=total,
+                    progress_callback=progress_callback,
+                    port=resolved_port
+                )
+                if ok:
+                    success_count += 1
         except Exception as e:
             err_str = str(e)
             if is_meta_stopped() or "Force Stop" in err_str:

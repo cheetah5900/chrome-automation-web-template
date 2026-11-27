@@ -665,6 +665,7 @@ def sync_ensure_chrome_debug_ready(port: int = 9222) -> bool:
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile_path}",
         "--disable-blink-features=AutomationControlled",
+        "--disable-notifications",
         "--remote-allow-origins=*",
         f"--load-extension={all_ext_dirs}",
         f"--disable-extensions-except={all_ext_dirs}",
@@ -1072,6 +1073,7 @@ async def launch_profile(payload: LaunchProfilePayload):
         f"--remote-debugging-port={debug_port}",
         f"--user-data-dir={profile_path}",
         "--disable-blink-features=AutomationControlled",
+        "--disable-notifications",
         "--remote-allow-origins=*",
         f"--load-extension={all_ext_dirs}",
         f"--disable-extensions-except={all_ext_dirs}",
@@ -4391,6 +4393,7 @@ class MetaScanRequest(BaseModel):
     video_prefix: str = "combined"
     start_date: str = ""
     start_hour: int | str = 18
+    start_minute: int | None = None
     folder_mode: str = "generic"
     playlist_name: str = ""
 
@@ -4403,10 +4406,12 @@ class MetaRunRequest(BaseModel):
     video_prefix: str = "combined"
     start_date: str = ""
     start_hour: int | str = 18
+    start_minute: int | None = None
     folder_mode: str = "generic"
     target_url: str = ""
     preset_name: str = ""
     preset: str = ""
+    port: int | None = None
     job_id: str | None = None
     delay_min: float = 5.0
     delay_max: float = 15.0
@@ -4466,7 +4471,35 @@ def resolve_composer_target_url(target_url: str = "", preset_name: str = "", dri
 
     return ""
 
-def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", delay_min: float = 5.0, delay_max: float = 15.0, preset_name: str = ""):
+def _normalize_meta_post_items(posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalizes Meta autopost queue items and resolves captions from files or folders."""
+    from app.meta_autopost import resolve_item_caption
+
+    norm_posts: list[dict[str, Any]] = []
+    for itm in posts:
+        norm = dict(itm)
+        v_path = itm.get("video_path") or itm.get("path") or itm.get("file") or itm.get("video_file") or itm.get("video") or ""
+        cap = resolve_item_caption(itm)
+        sch = itm.get("scheduled_datetime") or itm.get("schedule_time") or itm.get("datetime") or itm.get("date") or ""
+        sub = itm.get("subfolder_name") or itm.get("folder_name") or itm.get("title") or itm.get("name") or (os.path.basename(os.path.dirname(v_path)) if v_path else "")
+        norm["video_path"] = v_path
+        norm["caption"] = cap
+        norm["scheduled_datetime"] = sch
+        norm["subfolder_name"] = sub
+        norm_posts.append(norm)
+    return norm_posts
+
+
+def _find_missing_caption_labels(items: list[dict[str, Any]]) -> list[str]:
+    """Returns display labels for items missing non-empty captions without allow_empty_caption."""
+    return [
+        p.get("subfolder_name") or os.path.basename(p.get("video_path", "")) or f"Item #{i + 1}"
+        for i, p in enumerate(items)
+        if not (p.get("caption") or "").strip() and not p.get("allow_empty_caption")
+    ]
+
+
+def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", delay_min: float = 5.0, delay_max: float = 15.0, preset_name: str = "", port: int | None = None):
     global global_meta_progress
     import os
     import sys
@@ -4477,47 +4510,47 @@ def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", del
     from selenium.webdriver.common.by import By
 
     try:
-        bot = browser_manager.get()
-        if not bot or not bot.driver:
-            global_meta_progress["status"] = "error"
-            global_meta_progress["message"] = "เบราว์เซอร์ Chrome ไม่ได้เชื่อมต่อ (กรุณากด Launch Browser ก่อน)"
-            log("[Meta Auto Post] Error: Chrome driver is not attached")
-            return
+        from app.chrome_port_lock import chrome_port_lock
 
-        # Determine composer URL - check configured target_url or auto-detect from active Meta tab
-        composer_url = target_url.strip() if target_url else ""
+        # Determine composer URL - check configured target_url or auto-detect from active Meta tab under port lock
+        composer_url = (target_url or "").strip()
         if not composer_url:
-            curr_u = (bot.driver.current_url or "").strip()
-            if "facebook.com" in curr_u:
-                import urllib.parse
-                parsed = urllib.parse.urlparse(curr_u)
-                qs = urllib.parse.parse_qs(parsed.query)
-                asset_id = qs.get("asset_id", [""])[0]
-                if asset_id:
-                    composer_url = f"https://business.facebook.com/latest/reels_composer/?asset_id={asset_id}"
-                elif "reels_composer" in curr_u:
-                    composer_url = curr_u
+            probe_port = int(port) if port else 9222
+            with chrome_port_lock(probe_port, job_name="Meta Auto Post (ตรวจแท็บ)", log_fn=log):
+                bot = browser_manager.get(target_port=port)
+                if not bot or not bot.driver:
+                    global_meta_progress["status"] = "error"
+                    global_meta_progress["message"] = "เบราว์เซอร์ Chrome ไม่ได้เชื่อมต่อ (กรุณากด Launch Browser ก่อน)"
+                    log("[Meta Auto Post] Error: Chrome driver is not attached")
+                    return
+                curr_u = (bot.driver.current_url or "").strip()
+                if "facebook.com" in curr_u:
+                    import urllib.parse
+                    parsed = urllib.parse.urlparse(curr_u)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    asset_id = qs.get("asset_id", [""])[0]
+                    if asset_id:
+                        composer_url = f"https://business.facebook.com/latest/reels_composer/?asset_id={asset_id}"
+                    elif "reels_composer" in curr_u:
+                        composer_url = curr_u
+                    else:
+                        composer_url = "https://business.facebook.com/latest/reels_composer/"
                 else:
-                    composer_url = "https://business.facebook.com/latest/reels_composer/"
-            else:
-                global_meta_progress["status"] = "error"
-                global_meta_progress["message"] = "เบราว์เซอร์ไม่ได้เปิดหน้า Meta อยู่ กรุณาเปิดหน้าเพจ Meta Business Suite ก่อนเริ่มทำงาน"
-                log("[Meta Auto Post Error] เบราว์เซอร์ไม่ได้เปิดหน้า Meta อยู่ กรุณาเปิดหน้าเพจ Meta Business Suite ก่อนเริ่มทำงาน")
-                return
+                    global_meta_progress["status"] = "error"
+                    global_meta_progress["message"] = "เบราว์เซอร์ไม่ได้เปิดหน้า Meta อยู่ กรุณาเปิดหน้าเพจ Meta Business Suite ก่อนเริ่มทำงาน"
+                    log("[Meta Auto Post Error] เบราว์เซอร์ไม่ได้เปิดหน้า Meta อยู่ กรุณาเปิดหน้าเพจ Meta Business Suite ก่อนเริ่มทำงาน")
+                    return
 
-        # Normalize post items for runner flexibility
-        norm_posts = []
-        for itm in posts:
-            norm = dict(itm)
-            v_path = itm.get("video_path") or itm.get("path") or itm.get("file") or itm.get("video_file") or itm.get("video") or ""
-            cap = itm.get("caption") or itm.get("text") or itm.get("prompt") or itm.get("prompt_text") or itm.get("caption_text") or itm.get("description") or ""
-            sch = itm.get("scheduled_datetime") or itm.get("schedule_time") or itm.get("datetime") or itm.get("date") or ""
-            sub = itm.get("subfolder_name") or itm.get("title") or itm.get("name") or (os.path.basename(os.path.dirname(v_path)) if v_path else "")
-            norm["video_path"] = v_path
-            norm["caption"] = cap
-            norm["scheduled_datetime"] = sch
-            norm["subfolder_name"] = sub
-            norm_posts.append(norm)
+        # Normalize post items for runner flexibility and enforce caption guard
+        norm_posts = _normalize_meta_post_items(posts)
+        missing_caps = _find_missing_caption_labels(norm_posts)
+        if missing_caps:
+            err_msg = f"พบรายการที่ไม่มีข้อความแคปชั่น ({', '.join(missing_caps[:5])}) — ยกเลิกเพื่อป้องกันการโพสต์คลิปไม่มีแคปชั่น"
+            global_meta_progress["status"] = "error"
+            global_meta_progress["message"] = err_msg
+            global_meta_progress["errors"] = [err_msg]
+            log(f"[Meta Auto Post Error] {err_msg}")
+            return
 
         from app.meta_autopost import run_meta_autopost_batch
 
@@ -4527,11 +4560,12 @@ def _meta_autopost_worker(posts: list[dict[str, Any]], target_url: str = "", del
                 global_meta_progress[k] = v
 
         res = run_meta_autopost_batch(
-            posts=posts,
+            posts=norm_posts,
             target_url=composer_url,
             delay_min=delay_min,
             delay_max=delay_max,
-            progress_callback=_on_progress
+            progress_callback=_on_progress,
+            port=port
         )
 
         global_meta_progress["status"] = "completed" if res["ok"] else "completed_with_errors"
@@ -4562,7 +4596,9 @@ def run_meta_autopost(req: MetaRunRequest) -> dict[str, Any]:
             video_prefix=req.video_prefix,
             start_date=req.start_date,
             start_hour=req.start_hour,
-            folder_mode=req.folder_mode
+            start_minute=req.start_minute,
+            folder_mode=req.folder_mode,
+            playlist_name=req.playlist_name
         )
         scan_res = scan_meta_autopost(scan_req)
         scanned_items = scan_res.get("items", [])
@@ -4570,6 +4606,14 @@ def run_meta_autopost(req: MetaRunRequest) -> dict[str, Any]:
 
     if not posts:
         raise HTTPException(status_code=400, detail="ไม่มีรายการโพสต์ให้ดำเนินการ (กรุณาระบุ posts, items หรือ main_folder ที่ถูกต้อง)")
+
+    posts = _normalize_meta_post_items(posts)
+    missing_caps = _find_missing_caption_labels(posts)
+    if missing_caps:
+        raise HTTPException(
+            status_code=400,
+            detail=f"พบรายการที่ไม่มีข้อความแคปชั่น ({', '.join(missing_caps[:5])}) — ยกเลิกเพื่อป้องกันการโพสต์คลิปไม่มีแคปชั่น"
+        )
 
     req_pl = (getattr(req, "playlist_name", "") or "").strip()
     if req_pl:
@@ -4586,13 +4630,13 @@ def run_meta_autopost(req: MetaRunRequest) -> dict[str, Any]:
         "errors": []
     }
     
-    log(f"[Meta Auto Post] Received batch run request for {len(posts)} items (Delay: {req.delay_min}s - {req.delay_max}s)")
+    log(f"[Meta Auto Post] Received batch run request for {len(posts)} items (Port: {req.port or 'default'}, Delay: {req.delay_min}s - {req.delay_max}s)")
     
     import threading
     p_name = req.preset_name or req.preset
     t = threading.Thread(
         target=_meta_autopost_worker,
-        args=(posts, req.target_url, req.delay_min, req.delay_max, p_name),
+        args=(posts, req.target_url, req.delay_min, req.delay_max, p_name, req.port),
         daemon=True
     )
     t.start()
@@ -4832,8 +4876,11 @@ def scan_lakorn_autopost(req: MetaScanRequest) -> dict[str, Any]:
             video_path = os.path.join(final_dir, selected_video)
 
             post_day = base_day + timedelta(days=len(items))
-            random_minute = random.randint(0, 59)
-            item_dt = datetime(post_day.year, post_day.month, post_day.day, target_hour, random_minute)
+            if getattr(req, "start_minute", None) is not None and 0 <= int(req.start_minute) <= 59:
+                chosen_minute = int(req.start_minute)
+            else:
+                chosen_minute = random.randint(0, 59)
+            item_dt = datetime(post_day.year, post_day.month, post_day.day, target_hour, chosen_minute)
             scheduled_iso = item_dt.strftime("%Y-%m-%dT%H:%M")
 
             cap_text, cap_filename = ep_captions.get(ep, ("", ""))
@@ -5030,10 +5077,13 @@ def scan_meta_autopost(req: MetaScanRequest) -> dict[str, Any]:
                 except Exception:
                     pass
 
-        # Post once per day at target hour with a randomized minute (0-59)
+        # Post once per day at target hour with explicit start_minute or randomized minute (0-59)
         post_day = base_day + timedelta(days=len(items))
-        random_minute = random.randint(0, 59)
-        item_dt = datetime(post_day.year, post_day.month, post_day.day, target_hour, random_minute)
+        if getattr(req, "start_minute", None) is not None and 0 <= int(req.start_minute) <= 59:
+            chosen_minute = int(req.start_minute)
+        else:
+            chosen_minute = random.randint(0, 59)
+        item_dt = datetime(post_day.year, post_day.month, post_day.day, target_hour, chosen_minute)
         scheduled_iso = item_dt.strftime("%Y-%m-%dT%H:%M")
 
         # Find caption file (prioritizing caption.md / Caption.md in folder or 8 - Caption / 9 - Caption)
