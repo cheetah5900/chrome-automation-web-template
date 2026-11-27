@@ -38,6 +38,8 @@ class BrowserBot:
         else:
             # Opens a new Chrome window
             options.add_argument("--start-maximized")
+            options.add_argument("--disable-notifications")
+            options.add_experimental_option("prefs", {"profile.default_content_setting_values.notifications": 2})
             options.add_experimental_option("detach", True)
 
         try:
@@ -68,99 +70,135 @@ class BrowserBot:
             except Exception:
                 pass
 
-            # 2. Get milestone of the selected browser dynamically on macOS
+            # 2. Get milestone from live attached browser first, else selected binary on macOS
             milestone = None
             binary = None
             sys_name = platform.system()
-            
-            if sys_name == "Darwin":
-                paths = {
-                    "canary": "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-                    "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                    "brave": "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-                    "edge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
-                }
-                binary = paths.get(browser_type)
 
-            if binary and Path(binary).exists():
+            if attach:
                 try:
-                    res = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
-                    out = res.stdout.strip()
-                    m = re.search(r"(\d+)\.\d+", out)
-                    if m:
-                        milestone = int(m.group(1))
-                except Exception:
-                    pass
-                    
-                if milestone is None and sys_name == "Darwin":
+                    ver_url = f"http://127.0.0.1:{port}/json/version"
+                    with urllib.request.urlopen(ver_url, timeout=2) as ver_resp:
+                        ver_data = json.loads(ver_resp.read().decode("utf-8"))
+                    browser_str = str(ver_data.get("Browser") or "")
+                    m_live = re.search(r"/(\d+)\.\d+", browser_str)
+                    if m_live:
+                        milestone = int(m_live.group(1))
+                        print(f"Detected live browser milestone on port {port}: {milestone} ({browser_str})")
+                except Exception as live_err:
+                    print(f"Could not detect live browser milestone on port {port}: {live_err}")
+
+            if milestone is None:
+                if sys_name == "Darwin":
+                    paths = {
+                        "canary": "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+                        "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                        "brave": "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                        "edge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+                    }
+                    binary = paths.get(browser_type)
+
+                if binary and Path(binary).exists():
                     try:
-                        plist_path = binary.split("/Contents/MacOS/")[0] + "/Contents/Info.plist"
-                        if Path(plist_path).exists():
-                            res = subprocess.run(["defaults", "read", plist_path, "CFBundleShortVersionString"], capture_output=True, text=True, timeout=5)
-                            out = res.stdout.strip()
-                            m = re.search(r"^(\d+)", out)
-                            if m:
-                                milestone = int(m.group(1))
+                        res = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
+                        out = res.stdout.strip()
+                        m = re.search(r"(\d+)\.\d+", out)
+                        if m:
+                            milestone = int(m.group(1))
                     except Exception:
                         pass
 
-            # 3. Resolve driver path using Google CFT per milestone (macOS only)
+                    if milestone is None and sys_name == "Darwin":
+                        try:
+                            plist_path = binary.split("/Contents/MacOS/")[0] + "/Contents/Info.plist"
+                            if Path(plist_path).exists():
+                                res = subprocess.run(["defaults", "read", plist_path, "CFBundleShortVersionString"], capture_output=True, text=True, timeout=5)
+                                out = res.stdout.strip()
+                                m = re.search(r"^(\d+)", out)
+                                if m:
+                                    milestone = int(m.group(1))
+                        except Exception:
+                            pass
+
+            # 3. Resolve driver path using local cache first, then Google CFT per milestone (macOS only)
             driver_path = None
             if milestone and sys_name == "Darwin":
                 print(f"Detected macOS browser milestone version: {milestone}")
+                is_arm = platform.machine() == 'arm64' or platform.processor() == 'arm'
+                platform_name = "mac-arm64" if is_arm else "mac-x64"
+                driver_exe = "chromedriver"
                 drivers_dir = base_dir / "runtime" / "matched_drivers"
                 drivers_dir.mkdir(parents=True, exist_ok=True)
-                
-                # Fetch matching CFT version
-                version = None
-                try:
-                    url = "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json"
-                    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-                    with urllib.request.urlopen(req, timeout=10) as response:
-                        data = json.loads(response.read().decode('utf-8'))
-                        milestone_data = data.get("milestones", {}).get(str(milestone))
-                        if milestone_data:
-                            version = milestone_data.get("version")
-                except Exception as e:
-                    print(f"Error fetching milestone version: {e}")
-                    
-                if version:
-                    # Detect Apple Silicon (M1/M2/M3/M4) vs Intel dynamically
-                    is_arm = platform.machine() == 'arm64' or platform.processor() == 'arm'
-                    platform_name = "mac-arm64" if is_arm else "mac-x64"
-                    driver_exe = "chromedriver"
-                    
-                    driver_bin_path = drivers_dir / f"chromedriver-{version}" / f"chromedriver-{platform_name}" / driver_exe
-                    if driver_bin_path.exists():
-                        try:
-                            os.chmod(driver_bin_path, 0o755)
-                            subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(driver_bin_path)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        except Exception:
-                            pass
-                        driver_path = str(driver_bin_path)
-                        print(f"Using matched ChromeDriver for macOS: {driver_path}")
-                    else:
-                        zip_url = f"https://storage.googleapis.com/chrome-for-testing-public/{version}/{platform_name}/chromedriver-{platform_name}.zip"
-                        zip_file_path = drivers_dir / f"chromedriver-{version}.zip"
-                        
-                        print(f"Downloading matched ChromeDriver version {version} ({platform_name}) from CFT...")
-                        try:
-                            urllib.request.urlretrieve(zip_url, zip_file_path)
-                            with zipfile.ZipFile(zip_file_path, 'r') as zip_ref:
-                                zip_ref.extractall(drivers_dir / f"chromedriver-{version}")
-                                
-                            if driver_bin_path.exists():
-                                subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(driver_bin_path)], check=False)
+
+                def _ver_sort_key(p: Path) -> list[int]:
+                    nums = [int(x) for x in re.findall(r"\d+", str(p))]
+                    return nums
+
+                cached_candidates = [
+                    p for p in drivers_dir.glob(f"chromedriver-{milestone}.*/chromedriver-{platform_name}/{driver_exe}")
+                    if p.is_file()
+                ]
+                selenium_cache_dir = Path.home() / ".cache" / "selenium" / "chromedriver" / platform_name
+                if selenium_cache_dir.is_dir():
+                    cached_candidates.extend(
+                        p for p in selenium_cache_dir.glob(f"{milestone}.*/{driver_exe}") if p.is_file()
+                    )
+
+                if cached_candidates:
+                    cand = sorted(cached_candidates, key=_ver_sort_key)[-1]
+                    try:
+                        os.chmod(cand, 0o755)
+                    except Exception:
+                        pass
+                    driver_path = str(cand)
+                    print(f"Using locally cached ChromeDriver for milestone {milestone}: {driver_path}")
+
+                if driver_path is None:
+                    # Fetch matching CFT version
+                    version = None
+                    try:
+                        url = "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json"
+                        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+                        with urllib.request.urlopen(req, timeout=10) as response:
+                            data = json.loads(response.read().decode('utf-8'))
+                            milestone_data = data.get("milestones", {}).get(str(milestone))
+                            if milestone_data:
+                                version = milestone_data.get("version")
+                    except Exception as e:
+                        print(f"Error fetching milestone version: {e}")
+
+                    if version:
+                        driver_bin_path = drivers_dir / f"chromedriver-{version}" / f"chromedriver-{platform_name}" / driver_exe
+                        if driver_bin_path.exists():
+                            try:
                                 os.chmod(driver_bin_path, 0o755)
-                                driver_path = str(driver_bin_path)
-                                print(f"Successfully installed matched ChromeDriver for macOS: {driver_path}")
-                                
-                            if zip_file_path.exists():
-                                zip_file_path.unlink()
-                        except Exception as download_err:
-                            print(f"Failed to download matched ChromeDriver: {download_err}")
-                            if zip_file_path.exists():
-                                zip_file_path.unlink()
+                                subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(driver_bin_path)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            except Exception:
+                                pass
+                            driver_path = str(driver_bin_path)
+                            print(f"Using matched ChromeDriver for macOS: {driver_path}")
+                        else:
+                            zip_url = f"https://storage.googleapis.com/chrome-for-testing-public/{version}/{platform_name}/chromedriver-{platform_name}.zip"
+                            zip_file_path = drivers_dir / f"chromedriver-{version}.zip"
+
+                            print(f"Downloading matched ChromeDriver version {version} ({platform_name}) from CFT...")
+                            try:
+                                urllib.request.urlretrieve(zip_url, zip_file_path)
+                                with zipfile.ZipFile(zip_file_path, 'r') as zip_ref:
+                                    zip_ref.extractall(drivers_dir / f"chromedriver-{version}")
+
+                                if driver_bin_path.exists():
+                                    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(driver_bin_path)], check=False)
+                                    os.chmod(driver_bin_path, 0o755)
+                                    driver_path = str(driver_bin_path)
+                                    print(f"Successfully installed matched ChromeDriver for macOS: {driver_path}")
+
+                                if zip_file_path.exists():
+                                    zip_file_path.unlink()
+                            except Exception as download_err:
+                                print(f"Failed to download matched ChromeDriver: {download_err}")
+                                if zip_file_path.exists():
+                                    zip_file_path.unlink()
 
             # 4. Fallback to Selenium Manager if no custom driver resolved
             service = None

@@ -49,13 +49,7 @@ You are an expert Senior AI Engineer operating as a Single-Agent autonomous syst
 - **Do not commit unrequested modifications**: Keep all commits clean and limited to the files and changes that were explicitly requested.
 
 # Communication & Reporting Standard (i-have-adhd)
-Always respond using the **i-have-adhd** skill exclusively:
-1. **Zero Fluff**: Strip out conversational filler, repetitive summaries, passive phrasing, and preamble.
-2. **Exclusively Section 4 Table**: Output ONLY the 4-column **Issues Encountered & Solutions Table** (`### 🛠️ ปัญหาที่เจอ และวิธีแก้ปัญหา`).
-3. **Bold Keywords**: Bold key numbers, product names, modes, and decisive actions.
-4. **No Code Explanations (ห้ามอธิบายโค้ด)**: ห้ามอธิบายชื่อฟังก์ชัน, เมธอด, ไฟล์โค้ด หรือรายละเอียดโค้ด ให้สรุปเป็นภาษาพูดที่เข้าใจง่ายและสั้นกระชับที่สุด (High-level, plain language only).
-5. **Ultra-Brief (อธิบายสั้นกระชับ)**: แต่ละช่องในตารางต้องสั้นกระชับ ไม่เกิน 1-2 ประโยค ไม่เวิ่นเว้อ.
-6. **Clean Status Footer**: End with Branch, Commit ID, and Test Suite status (`### 🚀 ท้ายรายงาน (Footer / Status)`).
+Follow the global **i-have-adhd** skill exclusively (plain spoken Thai, ultra-brief, lead with result/next action, bold key numbers/actions, no tables unless explicitly requested, no code/function jargon unless asked).
 
 # Session Learnings
 
@@ -110,4 +104,13 @@ Always respond using the **i-have-adhd** skill exclusively:
 - Multi-Account Support: When the user's Google Flow tab is signed in as a secondary profile (`/u/1/`), batchexecute requests must include the `/u/1` URL prefix matching the tab's active session.
 - WebSocket Envelope Size: When listing project media via RPC, the response envelope often exceeds Python websockets' default 1MB buffer. Set `max_size=None` in `websockets.serve()` to allow arbitrary response sizes.
 - Direct Cloud Video CDN URLs: Videos generated through `batch_rpc` provide direct signed MP4 URLs from `flow-content.google`, allowing download without browser DOM scraping.
+
+## Meta Reels Auto Post Workflow & Runner Rule (Mandatory)
+- **ALWAYS read [meta-autopost Skill](file:///Users/litarcopperkaikem/Documents/Repositiry/chrome-automation-web-template/.agents/skills/meta-autopost/SKILL.md) (also mirrored at `skills/meta-autopost.md`) before invoking Meta Auto Post.**
+- **Official Runner**: Always use `scripts/meta_autopost_runner.py` to dispatch Meta Auto Post jobs via HTTP to the backend server on **Port `6969`** (`http://127.0.0.1:6969/api/meta-autopost/scan` & `/api/meta-autopost/run`), letting Port `6969` (`app/main.py` -> `app/meta_autopost.py`) handle all browser automation. Never bypass Port `6969` or create duplicate runner scripts.
+- **Restart 6969 After Edits**: Whenever `app/meta_autopost.py` or `app/main.py` changes, restart the Uvicorn process on Port `6969` before running `scripts/meta_autopost_runner.py`.
+- **Mandatory Rules**:
+  - Pass `--port <debug_port>` (e.g. `9223`) explicitly if targeting a non-9222 browser; never disturb Port `9222` if another workflow uses it.
+  - **NEVER click** `Customise post for Facebook and Instagram` — Facebook and Instagram must keep the exact same caption.
+  - Always use real captions from `Caption.md`, wait for 100% upload + UI settle before inserting/committing captions, recheck before clicking `Share`, and verify on `scheduled_posts`.
 

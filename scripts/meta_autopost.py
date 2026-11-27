@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-Standalone CLI script for high-performance Meta Reels Auto Post.
-Usage:
-    python3 scripts/meta_autopost.py --main-folder "/path/to/folder" --subfolders "1-5" --prefix "combined" --start-hour 18
+Legacy wrapper for Meta Reels Auto Post.
+Always delegates to the official Port 6969 runner: scripts/meta_autopost_runner.py.
+Do NOT bypass Port 6969 or import app.meta_autopost directly from CLI.
 """
 import sys
 from pathlib import Path
 
-# Ensure root dir is in sys.path
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from app.meta_autopost import main
+from scripts.meta_autopost_runner import main
 
 if __name__ == "__main__":
+    print("ℹ️ [Deprecated Wrapper] Redirecting to official runner: scripts/meta_autopost_runner.py -> Port 6969")
     main()
