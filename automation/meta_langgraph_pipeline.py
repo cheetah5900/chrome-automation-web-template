@@ -22,7 +22,12 @@ from langgraph.graph import END, StateGraph
 
 from app.chrome_port_lock import chrome_port_lock
 from automation.state_store import EpisodeStateStore
-from automation.telegram_notifier import load_config, send_message
+from automation.telegram_notifier import (
+    list_channels,
+    load_config,
+    resolve_channel_config,
+    send_message,
+)
 from scripts.meta_autopost_runner import (
     _find_caption_in_dir,
     _natural_sort_key,
@@ -100,6 +105,7 @@ _MONTH_MAP = {
 
 
 class PipelineState(TypedDict, total=False):
+    channel: str
     slot: str
     hour: int
     minute: int
@@ -111,6 +117,9 @@ class PipelineState(TypedDict, total=False):
     auto_archive: bool
     auto_refill: bool
     refill_only: bool
+    loop_after_refill: bool
+    loop_round: int
+    max_loop_rounds: int
     min_stock: int
     target_stock: int
     notify_telegram: bool
@@ -128,10 +137,28 @@ class PipelineState(TypedDict, total=False):
     archive_dir_name: str
     remaining_stock: int
     generated_count: int
+    refill_added: int
     refill_status: str
     retry_round: int
     errors: list[str]
     summary_text: str
+
+
+_TH_MONTHS = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
+
+
+def _format_thai_date_range(first_dt: str, last_dt: str) -> str:
+    """'2026-12-01T08:00','2026-12-02T18:00' -> '1 ธ.ค. 2569 ถึง 2 ธ.ค. 2569'."""
+
+    def _one(value: str) -> str:
+        try:
+            d = datetime.fromisoformat(str(value))
+            return f"{d.day} {_TH_MONTHS[d.month - 1]} {d.year + 543}"
+        except Exception:
+            return str(value)
+
+    a, b = _one(first_dt), _one(last_dt)
+    return a if a == b else f"{a} ถึง {b}"
 
 
 def _parse_slot_from_row(row_text: str, default_year: int = 2026) -> Optional[str]:
@@ -328,11 +355,18 @@ def inspect_scheduled_posts_cdp(
         return {"ok": False, "slots": {}, "error": str(exc)}
 
 
-def _normalize_episode_key(folder_name: str, video_name: str) -> str:
+def _normalize_episode_key(
+    folder_name: str,
+    video_name: str,
+    cfg: Optional[dict[str, Any]] = None,
+) -> str:
+    prefix = str((cfg or {}).get("episode_prefix") or "EP").strip() or "EP"
+    ch = str((cfg or {}).get("channel_name") or "").strip()
     m = re.match(r"^(\d+)", folder_name.strip())
-    if m:
-        return f"EP{int(m.group(1)):02d}"
-    return folder_name.strip() or video_name.strip()
+    base = f"{prefix}{int(m.group(1)):02d}" if m else (folder_name.strip() or video_name.strip())
+    if ch and ch != "finance":
+        return f"{ch}:{base}"
+    return base
 
 
 def _extract_archive_date(name: str) -> Optional[datetime]:
@@ -401,7 +435,7 @@ def _scan_eligible_episodes(
 
     scanned: list[dict[str, Any]] = []
     for folder in subfolders:
-        ep_key = _normalize_episode_key(folder.name, "")
+        ep_key = _normalize_episode_key(folder.name, "", cfg)
         if store.is_done(ep_key):
             continue
 
@@ -419,7 +453,7 @@ def _scan_eligible_episodes(
                 errors.append(f"ข้าม {folder.name}: ไม่มีแคปชั่น")
             continue
 
-        ep_key = _normalize_episode_key(folder.name, video_path.name)
+        ep_key = _normalize_episode_key(folder.name, video_path.name, cfg)
         if store.is_done(ep_key):
             continue
 
@@ -595,7 +629,7 @@ def _route_after_schedule(state: PipelineState) -> str:
         return "check_stock_and_refill"
     if state.get("pending_items"):
         return "dispatch_upload"
-    if state.get("auto_refill"):
+    if _should_enter_refill(state):
         return "check_stock_and_refill"
     return "report_telegram"
 
@@ -615,9 +649,11 @@ def _node_dispatch_upload(state: PipelineState) -> dict[str, Any]:
         try:
             send_message(
                 (
-                    f"🚀 <b>{label}: {len(pending)} คลิป</b> ({html.escape(slot)})\n"
-                    f"ช่วงวัน: <b>{html.escape(first_dt)}</b> → <b>{html.escape(last_dt)}</b>\n"
-                    f"เพจ: {html.escape(cfg.get('page_name', ''))}"
+                    f"🚀 <b><u>{label}: {len(pending)} คลิป</u></b> ({html.escape(slot)})\n"
+                    f"<blockquote>"
+                    f"• เพจ: <b>{html.escape(cfg.get('page_name', ''))}</b>\n"
+                    f"• ลงตั้งแต่: <b>{html.escape(_format_thai_date_range(first_dt, last_dt))}</b>"
+                    f"</blockquote>"
                 ),
                 config=cfg,
             )
@@ -639,7 +675,7 @@ def _node_dispatch_upload(state: PipelineState) -> dict[str, Any]:
         run_meta_runner(
             items=pending,
             target_url=cfg.get("composer_url", ""),
-            api_base=cfg.get("api_base", "http://127.0.0.1:6969"),
+            api_url=cfg.get("api_base", "http://127.0.0.1:6969"),
             port=int(cfg.get("debug_port", 9223)),
             delay_min=float(cfg.get("delay_min", 8.0)),
             delay_max=float(cfg.get("delay_max", 15.0)),
@@ -704,6 +740,16 @@ def _node_verify_live_posts(state: PipelineState) -> dict[str, Any]:
     }
 
 
+def _should_enter_refill(state: PipelineState) -> bool:
+    if not state.get("auto_refill") or state.get("dry_run"):
+        return False
+    if state.get("loop_after_refill"):
+        max_loops = int(state.get("max_loop_rounds") if state.get("max_loop_rounds") is not None else 1)
+        if int(state.get("loop_round") or 0) >= max_loops:
+            return False
+    return True
+
+
 def _route_after_verify(state: PipelineState) -> str:
     missing = state.get("missing_items") or []
     retry_round = int(state.get("retry_round") or 0)
@@ -712,7 +758,7 @@ def _route_after_verify(state: PipelineState) -> str:
         return "dispatch_upload"
     if state.get("auto_archive") and not missing and state.get("verified_slots"):
         return "archive_folders"
-    if state.get("auto_refill") and not state.get("dry_run"):
+    if _should_enter_refill(state):
         return "check_stock_and_refill"
     return "report_telegram"
 
@@ -778,7 +824,7 @@ def _node_archive_folders(state: PipelineState) -> dict[str, Any]:
 
 
 def _route_after_archive(state: PipelineState) -> str:
-    if state.get("auto_refill") and not state.get("dry_run"):
+    if _should_enter_refill(state):
         return "check_stock_and_refill"
     return "report_telegram"
 
@@ -790,13 +836,14 @@ def _node_check_stock_and_refill(state: PipelineState) -> dict[str, Any]:
     errors = list(state.get("errors") or [])
 
     min_stock = int(state.get("min_stock") if state.get("min_stock") is not None else cfg.get("min_stock", 5))
-    target_stock = int(state.get("target_stock") if state.get("target_stock") is not None else cfg.get("target_stock", 15))
+    target_stock = int(state.get("target_stock") if state.get("target_stock") is not None else cfg.get("target_stock", 10))
     remaining_stock = _count_available_stock(main_folder, cfg, db_path)
 
     if not state.get("auto_refill") or state.get("dry_run"):
         return {
             "remaining_stock": remaining_stock,
             "generated_count": int(state.get("generated_count") or 0),
+            "refill_added": 0,
             "refill_status": "skipped",
         }
 
@@ -807,6 +854,7 @@ def _node_check_stock_and_refill(state: PipelineState) -> dict[str, Any]:
         return {
             "remaining_stock": remaining_stock,
             "generated_count": int(state.get("generated_count") or 0),
+            "refill_added": 0,
             "refill_status": "sufficient",
         }
 
@@ -817,6 +865,7 @@ def _node_check_stock_and_refill(state: PipelineState) -> dict[str, Any]:
         return {
             "remaining_stock": remaining_stock,
             "generated_count": int(state.get("generated_count") or 0),
+            "refill_added": 0,
             "refill_status": "voicestudio_offline",
             "errors": errors,
         }
@@ -824,20 +873,26 @@ def _node_check_stock_and_refill(state: PipelineState) -> dict[str, Any]:
     producer_dir = str(cfg.get("producer_project_dir") or "").strip()
     producer_script = str(cfg.get("producer_script") or "scripts/new_episode.sh").strip()
     timeout_sec = int(cfg.get("producer_episode_timeout") or 4800)
+    ch_label = str(cfg.get("label") or cfg.get("channel_name") or "").strip()
+    ch_tag = f" ({html.escape(ch_label)})" if ch_label else ""
 
     if state.get("notify_telegram", True):
         try:
             send_message(
                 (
-                    f"🎬 <b>สต็อกคลิปเหลือ {remaining_stock} ตอน</b> (ต่ำกว่า {min_stock})\n"
-                    f"กำลังเริ่มสร้างคลิปเพิ่มจนครบ <b>{target_stock}</b> ตอน..."
+                    f"🎬 <b><u>เริ่มเติมสต็อกคลิป{ch_tag}</u></b>\n"
+                    f"<blockquote>"
+                    f"• สต็อกเดิม: <b>{remaining_stock} ตอน</b> (ต่ำกว่า <b>{min_stock}</b>)\n"
+                    f"• เป้าหมาย: สร้างเพิ่มถึง <b>{target_stock} ตอน</b>"
+                    f"</blockquote>"
                 ),
                 config=cfg,
             )
         except Exception:
             pass
 
-    generated_count = int(state.get("generated_count") or 0)
+    prev_generated = int(state.get("generated_count") or 0)
+    refill_added = 0
     consecutive_failures = 0
 
     while (
@@ -859,13 +914,16 @@ def _node_check_stock_and_refill(state: PipelineState) -> dict[str, Any]:
             )
             new_stock = _count_available_stock(main_folder, cfg, db_path)
             if proc.returncode == 0 and not has_fatal_banner and new_stock > remaining_stock:
-                generated_count += 1
+                refill_added += 1
                 consecutive_failures = 0
                 remaining_stock = new_stock
                 if state.get("notify_telegram", True):
                     try:
                         send_message(
-                            f"✅ สร้างคลิปเพิ่มแล้ว (+1) — สต็อกตอนนี้ <b>{remaining_stock}/{target_stock}</b> ตอน",
+                            (
+                                f"✅ <b><u>สร้างคลิปเพิ่มแล้ว{ch_tag} (+1)</u></b>\n"
+                                f"<blockquote>สต็อกตอนนี้: <b>{remaining_stock}/{target_stock} ตอน</b></blockquote>"
+                            ),
                             config=cfg,
                         )
                     except Exception:
@@ -889,9 +947,39 @@ def _node_check_stock_and_refill(state: PipelineState) -> dict[str, Any]:
 
     return {
         "remaining_stock": remaining_stock,
-        "generated_count": generated_count,
+        "generated_count": prev_generated + refill_added,
+        "refill_added": refill_added,
         "refill_status": status,
         "errors": errors,
+    }
+
+
+def _route_after_refill(state: PipelineState) -> str:
+    max_loops = int(state.get("max_loop_rounds") if state.get("max_loop_rounds") is not None else 1)
+    loop_round = int(state.get("loop_round") or 0)
+    if (
+        state.get("loop_after_refill")
+        and int(state.get("refill_added") or 0) > 0
+        and loop_round < max_loops
+        and not state.get("refill_only")
+        and not state.get("dry_run")
+        and not _REFILL_STOP_EVENT.is_set()
+    ):
+        return "prepare_relook"
+    return "report_telegram"
+
+
+def _node_prepare_relook(state: PipelineState) -> dict[str, Any]:
+    return {
+        "loop_round": int(state.get("loop_round") or 0) + 1,
+        "refill_added": 0,
+        "retry_round": 0,
+        "planned_items": [],
+        "pending_items": [],
+        "verified_slots": [],
+        "missing_items": [],
+        "occupied_slots": [],
+        "occupied_captions": [],
     }
 
 
@@ -910,45 +998,51 @@ def _node_report_telegram(state: PipelineState) -> dict[str, Any]:
     dry_run = bool(state.get("dry_run"))
 
     mode_label = "DRY-RUN (สแกนแผนงาน)" if dry_run else "สรุปงาน Auto Post"
-    lines = [
-        f"📌 <b>{mode_label}</b> ({html.escape(slot)})",
-        f"เพจ: {html.escape(cfg.get('page_name', ''))}",
-        f"แผนที่จัดได้: <b>{len(planned)}</b> คลิป",
+    morning_cnt = sum(1 for it in planned if str(it["scheduled_datetime"])[11:13] == "08")
+    evening_cnt = sum(1 for it in planned if str(it["scheduled_datetime"])[11:13] == "18")
+    detail_lines = [
+        f"• เพจ: <b>{html.escape(cfg.get('page_name', ''))}</b>",
+        f"• เหลือวิดีโอ <b>{len(planned)} คลิป</b> (08:00 <b>{morning_cnt} คลิป</b> และ 18:00 <b>{evening_cnt} คลิป</b>)",
     ]
     if planned:
-        lines.append(
-            f"ช่วงวัน: <b>{html.escape(planned[0]['scheduled_datetime'])}</b> → <b>{html.escape(planned[-1]['scheduled_datetime'])}</b>"
+        detail_lines.append(
+            f"• ลงตั้งแต่: <b>{html.escape(_format_thai_date_range(planned[0]['scheduled_datetime'], planned[-1]['scheduled_datetime']))}</b>"
         )
         preview = ", ".join(html.escape(it["episode_key"]) for it in planned[:5])
         if len(planned) > 5:
             preview += f" (+อีก {len(planned) - 5})"
-        lines.append(f"ตอน: {preview}")
+        detail_lines.append(f"• ตอน: <b>{preview}</b>")
     elif not state.get("refill_only"):
-        lines.append("ไม่พบตอนใหม่หรือไม่มีช่องวันว่างในช่วงที่กำหนด")
+        detail_lines.append("• ยังไม่มีตอนใหม่หรือไม่มีช่องวันว่างในช่วงที่กำหนด")
 
     if not dry_run and planned:
-        lines.append(f"ตรวจหน้า Scheduled Posts ผ่าน: <b>{len(verified)}/{len(planned)}</b>")
+        detail_lines.append(f"• ตรวจหน้า Scheduled Posts ผ่าน: <b>{len(verified)}/{len(planned)}</b>")
         if missing:
             miss_str = ", ".join(html.escape(m["episode_key"]) for m in missing[:5])
-            lines.append(f"⚠️ ยังตกหล่น {len(missing)} ตอน: {miss_str}")
+            detail_lines.append(f"• ⚠️ ยังตกหล่น <b>{len(missing)}</b> ตอน: {miss_str}")
         if archived:
             arch_note = f" → <code>{html.escape(archive_dir_name)}</code>" if archive_dir_name else ""
-            lines.append(f"📦 ย้ายเข้าคลังลงแล้ว: <b>{len(archived)}</b> โฟลเดอร์{arch_note}")
+            detail_lines.append(f"• 📦 ย้ายเข้าคลังแล้ว: <b>{len(archived)}</b> โฟลเดอร์{arch_note}")
 
-    if remaining_stock is not None:
-        lines.append(f"🎬 สต็อกคลิปคงเหลือพร้อมลง: <b>{remaining_stock}</b> ตอน")
+    if remaining_stock is not None and not dry_run:
+        detail_lines.append(f"• 🎬 สต็อกคลิปคงเหลือพร้อมลง: <b>{remaining_stock} ตอน</b>")
 
     if refill_status and refill_status not in ("skipped", "sufficient"):
         if refill_status == "voicestudio_offline":
-            lines.append("⚠️ ยังสร้างคลิปเพิ่มไม่ได้: VoiceStudio ปิดอยู่")
+            detail_lines.append("• ⚠️ ยังสร้างคลิปเพิ่มไม่ได้: <b>VoiceStudio ปิดอยู่</b>")
         else:
-            lines.append(f"🏭 เติมสต็อก ({html.escape(refill_status)}): สร้างเพิ่ม <b>{generated_count}</b> ตอน")
+            detail_lines.append(f"• 🏭 เติมสต็อก ({html.escape(refill_status)}): สร้างเพิ่ม <b>{generated_count} ตอน</b>")
+
+    sections = [
+        f"📌 <b><u>{mode_label}</u></b> ({html.escape(slot)})",
+        "<blockquote>" + "\n".join(detail_lines) + "</blockquote>",
+    ]
 
     if errors:
         err_preview = "\n".join(f"• {html.escape(e[:160])}" for e in errors[:3])
-        lines.append(f"⚠️ หมายเหตุ:\n{err_preview}")
+        sections.append(f"\n⚠️ <b><u>หมายเหตุ</u></b>\n<blockquote>{err_preview}</blockquote>")
 
-    summary = "\n".join(lines)
+    summary = "\n".join(sections)
     if state.get("notify_telegram", True):
         try:
             send_message(summary, config=cfg)
@@ -967,6 +1061,7 @@ def build_meta_autopost_graph():
     graph.add_node("verify_live_posts", _node_verify_live_posts)
     graph.add_node("archive_folders", _node_archive_folders)
     graph.add_node("check_stock_and_refill", _node_check_stock_and_refill)
+    graph.add_node("prepare_relook", _node_prepare_relook)
     graph.add_node("report_telegram", _node_report_telegram)
 
     graph.set_entry_point("scan_folder")
@@ -999,12 +1094,21 @@ def build_meta_autopost_graph():
             "report_telegram": "report_telegram",
         },
     )
-    graph.add_edge("check_stock_and_refill", "report_telegram")
+    graph.add_conditional_edges(
+        "check_stock_and_refill",
+        _route_after_refill,
+        {
+            "prepare_relook": "prepare_relook",
+            "report_telegram": "report_telegram",
+        },
+    )
+    graph.add_edge("prepare_relook", "scan_folder")
     graph.add_edge("report_telegram", END)
     return graph.compile()
 
 
 def run_pipeline(
+    channel: Optional[str] = None,
     slot: str = "both",
     hour: Optional[int] = None,
     minute: Optional[int] = None,
@@ -1016,6 +1120,8 @@ def run_pipeline(
     auto_archive: bool = False,
     auto_refill: bool = False,
     refill_only: bool = False,
+    loop_after_refill: bool = False,
+    max_loop_rounds: int = 1,
     min_stock: Optional[int] = None,
     target_stock: Optional[int] = None,
     notify_telegram: bool = True,
@@ -1023,11 +1129,13 @@ def run_pipeline(
     config: Optional[dict[str, Any]] = None,
     db_path: Optional[str | Path] = None,
 ) -> PipelineState:
-    """Executes the compiled LangGraph Meta Auto Post pipeline and returns final state."""
-    cfg = config or load_config()
+    """Executes the compiled LangGraph Meta Auto Post pipeline for one channel."""
+    base_cfg = config or load_config()
+    cfg = resolve_channel_config(base_cfg, channel)
     slot_clean = (slot or "both").lower()
     default_h, default_m = SLOT_DEFAULT_HOURS.get(slot_clean, (8, 0))
     init_state: PipelineState = {
+        "channel": str(cfg.get("channel_name") or channel or "finance"),
         "slot": slot_clean,
         "hour": int(hour if hour is not None else default_h),
         "minute": int(minute if minute is not None else default_m),
@@ -1039,8 +1147,11 @@ def run_pipeline(
         "auto_archive": bool(auto_archive),
         "auto_refill": bool(auto_refill),
         "refill_only": bool(refill_only),
+        "loop_after_refill": bool(loop_after_refill),
+        "loop_round": 0,
+        "max_loop_rounds": int(max_loop_rounds),
         "min_stock": int(min_stock if min_stock is not None else cfg.get("min_stock", 5)),
-        "target_stock": int(target_stock if target_stock is not None else cfg.get("target_stock", 15)),
+        "target_stock": int(target_stock if target_stock is not None else cfg.get("target_stock", 10)),
         "notify_telegram": bool(notify_telegram),
         "max_retry_rounds": int(max_retry_rounds),
         "config": cfg,
@@ -1050,8 +1161,41 @@ def run_pipeline(
     return app.invoke(init_state)
 
 
+def run_all_channels(
+    slot: str = "both",
+    days_ahead: Optional[int] = None,
+    dry_run: bool = True,
+    auto_archive: bool = False,
+    auto_refill: bool = False,
+    loop_after_refill: bool = False,
+    notify_telegram: bool = True,
+    config: Optional[dict[str, Any]] = None,
+    db_path: Optional[str | Path] = None,
+) -> dict[str, PipelineState]:
+    """Runs all configured channels (e.g. finance then car) sequentially to avoid Chrome/resource contention."""
+    base_cfg = config or load_config()
+    results: dict[str, PipelineState] = {}
+    for ch in list_channels(base_cfg):
+        if _REFILL_STOP_EVENT.is_set():
+            break
+        results[ch] = run_pipeline(
+            channel=ch,
+            slot=slot,
+            days_ahead=days_ahead,
+            dry_run=dry_run,
+            auto_archive=auto_archive,
+            auto_refill=auto_refill,
+            loop_after_refill=loop_after_refill,
+            notify_telegram=notify_telegram,
+            config=base_cfg,
+            db_path=db_path,
+        )
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="LangGraph + Telegram Meta Reels Auto Post Pipeline")
+    parser.add_argument("--channel", default="finance", help="finance, car, or all (default: finance)")
     parser.add_argument("--slot", choices=["morning", "evening", "both"], default="both")
     parser.add_argument("--hour", type=int, default=None)
     parser.add_argument("--minute", type=int, default=None)
@@ -1063,12 +1207,27 @@ def main() -> None:
     parser.add_argument("--auto-archive", action="store_true")
     parser.add_argument("--auto-refill", action="store_true")
     parser.add_argument("--refill-only", action="store_true")
+    parser.add_argument("--loop-after-refill", action="store_true")
     parser.add_argument("--min-stock", type=int, default=None)
     parser.add_argument("--target-stock", type=int, default=None)
     parser.add_argument("--no-telegram", action="store_true")
     args = parser.parse_args()
 
+    if args.channel.strip().lower() == "all":
+        res_map = run_all_channels(
+            slot=args.slot,
+            days_ahead=args.days_ahead,
+            dry_run=args.dry_run,
+            auto_archive=args.auto_archive,
+            auto_refill=args.auto_refill,
+            loop_after_refill=args.loop_after_refill,
+            notify_telegram=not args.no_telegram,
+        )
+        print("\n\n".join(st.get("summary_text", "") for st in res_map.values()))
+        return
+
     result = run_pipeline(
+        channel=args.channel,
         slot=args.slot,
         hour=args.hour,
         minute=args.minute,
@@ -1080,6 +1239,7 @@ def main() -> None:
         auto_archive=args.auto_archive,
         auto_refill=args.auto_refill,
         refill_only=args.refill_only,
+        loop_after_refill=args.loop_after_refill,
         min_stock=args.min_stock,
         target_stock=args.target_stock,
         notify_telegram=not args.no_telegram,

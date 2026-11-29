@@ -1,7 +1,8 @@
-"""Telegram Bot API client with local gitignored config loading."""
+"""Telegram Bot API client and multi-channel config resolver."""
 
 from __future__ import annotations
 
+import html
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,35 @@ def load_config(config_path: Optional[str | Path] = None) -> dict[str, Any]:
     cfg["chat_id"] = str(cfg["chat_id"]).strip()
     cfg["bot_token"] = str(cfg["bot_token"]).strip()
     return cfg
+
+
+def list_channels(config: dict[str, Any]) -> list[str]:
+    """Returns configured channel keys in priority order, defaulting to ['finance']."""
+    channels = config.get("channels")
+    if isinstance(channels, dict) and channels:
+        return [str(k).strip() for k in channels.keys() if str(k).strip()]
+    return [str(config.get("default_channel") or "finance").strip()]
+
+
+def resolve_channel_config(
+    config: dict[str, Any],
+    channel: Optional[str] = None,
+) -> dict[str, Any]:
+    """Merges shared top-level config with channel-specific overrides cleanly."""
+    channels = config.get("channels")
+    merged = {k: v for k, v in config.items() if k != "channels"}
+    if not isinstance(channels, dict) or not channels:
+        if channel:
+            merged["channel_name"] = str(channel).strip()
+        return merged
+
+    selected = (channel or config.get("default_channel") or next(iter(channels.keys()))).strip()
+    if selected not in channels:
+        raise ValueError(f"Unknown channel '{selected}'. Available: {', '.join(channels.keys())}")
+
+    merged.update(channels[selected])
+    merged["channel_name"] = selected
+    return merged
 
 
 def _api_url(token: str, method: str) -> str:
@@ -83,10 +113,18 @@ def send_message(
     reply_markup: Optional[dict[str, Any]] = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Sends a text message to configured Telegram chat_id, auto-splitting if long."""
+    """Sends a text message to configured Telegram chat_id, auto-prepending project_prefix and splitting if long."""
     cfg = config or load_config()
+    raw_text = str(text or "")
+    prefix = str(cfg.get("project_prefix") or "").strip()
+    if prefix and prefix not in raw_text[: len(prefix) + 20]:
+        if parse_mode == "HTML":
+            raw_text = f"<b><u>{html.escape(prefix)}</u></b>\n{raw_text}"
+        else:
+            raw_text = f"{prefix}\n{raw_text}"
+
     url = _api_url(cfg["bot_token"], "sendMessage")
-    chunks = _split_chunks(text)
+    chunks = _split_chunks(raw_text)
     last_data: dict[str, Any] = {}
 
     for idx, chunk in enumerate(chunks):
@@ -102,7 +140,6 @@ def send_message(
 
         resp = requests.post(url, json=payload, timeout=timeout)
         if not resp.ok and parse_mode:
-            # Fallback to plain text if HTML formatting was rejected
             payload.pop("parse_mode", None)
             resp = requests.post(url, json=payload, timeout=timeout)
         resp.raise_for_status()

@@ -5,23 +5,21 @@ from automation.telegram_notifier import (
     DEFAULT_CONFIG_PATH,
     get_me,
     get_updates,
+    list_channels,
     load_config,
+    resolve_channel_config,
     send_message,
     send_photo,
-)
-from automation.meta_langgraph_pipeline import (
-    build_meta_autopost_graph,
-    run_pipeline,
 )
 
 __all__ = [
     "DEFAULT_CONFIG_PATH",
     "EpisodeStateStore",
-    "build_meta_autopost_graph",
     "get_me",
     "get_updates",
+    "list_channels",
     "load_config",
-    "run_pipeline",
+    "resolve_channel_config",
     "send_message",
     "send_photo",
 ]
