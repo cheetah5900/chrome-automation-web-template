@@ -191,7 +191,7 @@ def handle_command(
             summaries.append(res.get("summary_text") or f"{ch}: สแกนเสร็จแล้ว")
         return "\n\n".join(summaries)
 
-    if sub in ("run", "run_auto"):
+    if sub == "run":
         target = (arg or "all").lower()
         available = list_channels(cfg)
         if target != "all" and target not in available:
@@ -284,45 +284,6 @@ def handle_command(
         return (
             f"🎬 <b><u>รับคำสั่ง {p}refill {html.escape(target)}</u></b>\n"
             f"<blockquote>กำลังเช็ก <b>VoiceStudio</b> และเติมสต็อกถึง <b>{target_stock} ตอน</b>...</blockquote>"
-        )
-
-    if sub in ("run_morning", "run_evening"):
-        slot = "morning" if sub == "run_morning" else "evening"
-        if arg and not re.match(r"^\d{4}-\d{2}-\d{2}$", arg):
-            return f"รูปแบบวันที่ไม่ถูกต้อง ใช้ <code>{p}run_morning 2026-12-25</code>"
-        if not _RUN_LOCK.acquire(blocking=False):
-            return f"⏳ มีงานอัปโหลดกำลังรันอยู่แล้ว รอจบก่อนหรือกด {p}stop"
-        reset_refill_stop()
-
-        def _worker() -> None:
-            try:
-                run_pipeline(
-                    channel=str(cfg.get("default_channel") or "finance"),
-                    slot=slot,
-                    max_date=arg,
-                    dry_run=False,
-                    auto_archive=True,
-                    auto_refill=False,
-                    notify_telegram=True,
-                    config=cfg,
-                    db_path=db_path,
-                )
-            except Exception as exc:
-                try:
-                    send_message(f"❌ งาน <b>{slot}</b> ขัดข้อง: {html.escape(str(exc))}", config=cfg)
-                except Exception:
-                    pass
-            finally:
-                _RUN_LOCK.release()
-
-        if runner_spawner:
-            runner_spawner(_worker)
-        else:
-            threading.Thread(target=_worker, daemon=True).start()
-        cap_note = f"ไม่เกิน <b>{arg}</b>" if arg else "ทุกตอนที่พร้อม"
-        return (
-            f"🎬 <b><u>รับคำสั่งรอบ {slot}</u></b>\n"
-            f"<blockquote>เป้าหมาย: {cap_note} — กำลังเริ่มทำงาน...</blockquote>"
         )
 
     if sub == "pause":
