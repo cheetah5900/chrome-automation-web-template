@@ -128,6 +128,7 @@ class PipelineState(TypedDict, total=False):
     db_path: str
     scanned_items: list[dict[str, Any]]
     occupied_slots: list[str]
+    live_occupied_slots: list[str]
     occupied_captions: list[str]
     planned_items: list[dict[str, Any]]
     pending_items: list[dict[str, Any]]
@@ -147,18 +148,65 @@ class PipelineState(TypedDict, total=False):
 _TH_MONTHS = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 
 
+def _format_thai_date(value: str) -> str:
+    """'2026-12-02' or '2026-12-02T18:00' -> '2 ธ.ค. 2569'."""
+    try:
+        d = datetime.fromisoformat(str(value))
+        return f"{d.day} {_TH_MONTHS[d.month - 1]} {d.year + 543}"
+    except Exception:
+        return str(value)
+
+
 def _format_thai_date_range(first_dt: str, last_dt: str) -> str:
-    """'2026-12-01T08:00','2026-12-02T18:00' -> '1 ธ.ค. 2569 ถึง 2 ธ.ค. 2569'."""
-
-    def _one(value: str) -> str:
-        try:
-            d = datetime.fromisoformat(str(value))
-            return f"{d.day} {_TH_MONTHS[d.month - 1]} {d.year + 543}"
-        except Exception:
-            return str(value)
-
-    a, b = _one(first_dt), _one(last_dt)
+    a, b = _format_thai_date(first_dt), _format_thai_date(last_dt)
     return a if a == b else f"{a} ถึง {b}"
+
+
+def _slot_coverage(
+    occupied: list[str] | set[str],
+    times: list[str],
+    start_day: datetime,
+    end_day: Optional[datetime],
+) -> dict[str, dict[str, Any]]:
+    """Per time slot: last booked date and how many free days remain up to `end_day`."""
+    occ = set(occupied)
+    result: dict[str, dict[str, Any]] = {}
+    for hhmm in times:
+        booked = sorted(s.split("T")[0] for s in occ if "T" in s and s.endswith(f"T{hhmm}"))
+        need = 0
+        if end_day is not None:
+            cur = start_day
+            while cur.date() <= end_day.date():
+                if f"{cur.strftime('%Y-%m-%d')}T{hhmm}" not in occ:
+                    need += 1
+                cur += timedelta(days=1)
+        result[hhmm] = {"last": booked[-1] if booked else None, "need": need}
+    return result
+
+
+def _resolve_target_times(state: "PipelineState", cfg: dict[str, Any]) -> list[str]:
+    slot = (state.get("slot") or "both").lower()
+    if slot == "both":
+        return [str(t).strip().zfill(5) for t in (cfg.get("slots") or ["08:00", "18:00"])]
+    default_h, default_m = SLOT_DEFAULT_HOURS.get(slot, (8, 0))
+    hour = int(state.get("hour") if state.get("hour") is not None else default_h)
+    minute = int(state.get("minute") if state.get("minute") is not None else default_m)
+    return [f"{hour:02d}:{minute:02d}"]
+
+
+def _resolve_horizon(state: "PipelineState", cfg: dict[str, Any]) -> tuple[datetime, Optional[datetime]]:
+    days_ahead = int(state.get("days_ahead") if state.get("days_ahead") is not None else cfg.get("days_ahead", 25))
+    if state.get("start_date"):
+        start_day = datetime.strptime(state["start_date"], "%Y-%m-%d")
+    else:
+        start_day = datetime.now() + timedelta(days=1)
+    if state.get("max_date"):
+        end_day: Optional[datetime] = datetime.strptime(state["max_date"], "%Y-%m-%d")
+    elif days_ahead > 0:
+        end_day = datetime.now() + timedelta(days=days_ahead)
+    else:
+        end_day = None
+    return start_day, end_day
 
 
 def _parse_slot_from_row(row_text: str, default_year: int = 2026) -> Optional[str]:
@@ -539,6 +587,7 @@ def _node_check_live_schedule(state: PipelineState) -> dict[str, Any]:
     elif live_res.get("error") and not occupied_set:
         errors.append(f"Live schedule check fallback: {live_res['error']}")
 
+    live_occupied = sorted(occupied_set)
     norm_live = [re.sub(r"\s+", " ", t).strip() for t in live_texts if t]
 
     eligible: list[dict[str, Any]] = []
@@ -552,6 +601,7 @@ def _node_check_live_schedule(state: PipelineState) -> dict[str, Any]:
     if state.get("refill_only"):
         return {
             "occupied_slots": sorted(occupied_set),
+            "live_occupied_slots": live_occupied,
             "occupied_captions": live_texts,
             "planned_items": [],
             "pending_items": [],
@@ -614,6 +664,7 @@ def _node_check_live_schedule(state: PipelineState) -> dict[str, Any]:
     remaining = max(0, len(eligible) - len(planned)) if not state.get("dry_run") else len(eligible)
     return {
         "occupied_slots": sorted(occupied_set),
+        "live_occupied_slots": live_occupied,
         "occupied_captions": live_texts,
         "planned_items": planned,
         "pending_items": list(planned),
@@ -998,20 +1049,34 @@ def _node_report_telegram(state: PipelineState) -> dict[str, Any]:
     dry_run = bool(state.get("dry_run"))
 
     mode_label = "DRY-RUN (สแกนแผนงาน)" if dry_run else "สรุปงาน Auto Post"
-    morning_cnt = sum(1 for it in planned if str(it["scheduled_datetime"])[11:13] == "08")
-    evening_cnt = sum(1 for it in planned if str(it["scheduled_datetime"])[11:13] == "18")
-    detail_lines = [
-        f"• เพจ: <b>{html.escape(cfg.get('page_name', ''))}</b>",
-        f"• เหลือวิดีโอ <b>{len(planned)} คลิป</b> (08:00 <b>{morning_cnt} คลิป</b> และ 18:00 <b>{evening_cnt} คลิป</b>)",
-    ]
+    detail_lines = [f"• เพจ: <b>{html.escape(cfg.get('page_name', ''))}</b>"]
+    if remaining_stock is not None:
+        detail_lines.append(f"• เหลือวิดีโอ <b>{remaining_stock} คลิป</b>")
+
+    if not state.get("refill_only"):
+        times = _resolve_target_times(state, cfg)
+        start_day, end_day = _resolve_horizon(state, cfg)
+        basis = state.get("live_occupied_slots") if dry_run else state.get("occupied_slots")
+        coverage = _slot_coverage(basis or [], times, start_day, end_day)
+        for hhmm in times:
+            last = coverage[hhmm]["last"]
+            if last:
+                detail_lines.append(f"• เวลา {hhmm} ลงถึงวันที่ <b>{html.escape(_format_thai_date(last))}</b> แล้ว")
+            else:
+                detail_lines.append(f"• เวลา {hhmm} ยังไม่มีคิวที่ลงไว้")
+        if end_day is not None:
+            need_lines = [
+                f"• ต้องลงเวลา {hhmm} เพิ่ม <b>{coverage[hhmm]['need']} คลิป</b>"
+                for hhmm in times
+                if coverage[hhmm]["need"] > 0
+            ]
+            detail_lines.extend(need_lines or ["• คิวเต็มครบทุกเวลาแล้ว"])
+
     if planned:
-        detail_lines.append(
-            f"• ลงตั้งแต่: <b>{html.escape(_format_thai_date_range(planned[0]['scheduled_datetime'], planned[-1]['scheduled_datetime']))}</b>"
-        )
         preview = ", ".join(html.escape(it["episode_key"]) for it in planned[:5])
         if len(planned) > 5:
             preview += f" (+อีก {len(planned) - 5})"
-        detail_lines.append(f"• ตอน: <b>{preview}</b>")
+        detail_lines.append(f"• ตอนที่จะลง: <b>{preview}</b>")
     elif not state.get("refill_only"):
         detail_lines.append("• ยังไม่มีตอนใหม่หรือไม่มีช่องวันว่างในช่วงที่กำหนด")
 
@@ -1023,9 +1088,6 @@ def _node_report_telegram(state: PipelineState) -> dict[str, Any]:
         if archived:
             arch_note = f" → <code>{html.escape(archive_dir_name)}</code>" if archive_dir_name else ""
             detail_lines.append(f"• 📦 ย้ายเข้าคลังแล้ว: <b>{len(archived)}</b> โฟลเดอร์{arch_note}")
-
-    if remaining_stock is not None and not dry_run:
-        detail_lines.append(f"• 🎬 สต็อกคลิปคงเหลือพร้อมลง: <b>{remaining_stock} ตอน</b>")
 
     if refill_status and refill_status not in ("skipped", "sufficient"):
         if refill_status == "voicestudio_offline":
